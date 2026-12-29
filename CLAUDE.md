@@ -94,6 +94,19 @@ themselves. Never hand-edit files under `factory/`. Design + build
 brief: `docs/game-factory.md`. Verify with
 `node --experimental-websocket scripts/verify-factory.mjs`.
 
+### The Game Factory grid (`factory-grid/`) — ours, TV-first
+
+The GAME FACTORY card opens `/factory-grid/`, not the book: one page of
+tiles for every game, because the book cannot be paged through with a pad
+at 550+ games. `factory-grid/index.html` is OUR file (edit it freely); it
+reads the game list out of the mirrored book (`const GAMES = [...]` in
+`/factory/index.html`) at load, so it needs no generated data and follows
+the mirror by itself. Games open in an iframe and the injected overlay's
+PS hold calls `parent.closeGame()` back to the grid. Ben's book is
+untouched and still served at `/factory/`. `build-local.sh` copies
+`factory-grid` for the Pi. Verify with
+`node --experimental-websocket scripts/verify-factory-grid.mjs`.
+
 ## Game conventions (every game, no exceptions)
 
 - `<script src="https://ses.q5labs.co/lib/controller.js"></script>` in

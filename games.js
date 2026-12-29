@@ -179,10 +179,10 @@ window.GAMES_DATA = [
   {
     "slug": "game-factory",
     "title": "GAME FACTORY",
-    "genre": "BY BEN \u00b7 130+ GAMES",
+    "genre": "BY BEN \u00b7 550+ GAMES",
     "status": "PRESS START",
     "icon": "gamefactory",
     "iconSrc": "/factory/icon-512.png",
-    "href": "/factory/"
+    "href": "/factory-grid/"
   }
 ];
