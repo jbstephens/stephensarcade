@@ -33,7 +33,123 @@
   try { nav.__gfPadFilter = true; } catch (e) {}
 })();
 </script>
-<script src="touchpad.js?v=2"></script>
+<script src="touchpad.js?v=12"></script>
+<script>
+// 🎬 REPLAY STUDIO: each run is saved as the keys held on every frame (from the level start), so the Game Factory book
+// can play it back exactly. Gameplay Math.random uses a seeded dice during recording/replay so it happens the same way.
+// Saved in localStorage.gfReplays = { [file]: [ {id, date, level, lv, frames, data, taps, sync, won, fav, seed, ctx, st, post} ] } (newest first).
+// ?replay=N plays back run N with no keys, no saving and no trophies (&speed=0.33|1|2). The game sets RS.hooks.
+const RS = (() => {
+  const FILE = 'robojump4.html', MAXF = 60 * 60 * 5, MINF = 180;
+  const q = new URLSearchParams(location.search), rn = q.get('replay');
+  const R = { FILE, on: false, inUpd: false, starting: false, skip: false, speed: 1, rec: null, play: null, f: 0, desync: -1, done: false, hooks: null };
+  const LS = window.localStorage, realRand = Math.random;
+  let seed = 1;
+  const rng = () => { seed = (seed + 0x6D2B79F5) | 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  Math.random = () => R.on && (R.inUpd || R.starting) ? rng() : realRand();
+  const frameSeed = f => { seed = ((R.rec || R.play).seed * 7919 + f * 104729) | 0; };
+  R.all = () => { try { const o = JSON.parse(LS.getItem('gfReplays') || '{}'); return o && typeof o === 'object' ? o : {}; } catch (_) { return {}; } };
+  const rle = a => { const o = []; for (let i = 0; i < a.length;) { let j = i; while (j < a.length && a[j] === a[i]) j++; o.push(a[i].toString(36) + (j - i > 1 ? '*' + (j - i).toString(36) : '')); i = j; } return o.join(','); };
+  const unrle = s => { const a = []; if (s) for (const p of s.split(',')) { const [m, n] = p.split('*'); for (let k = n ? parseInt(n, 36) : 1; k > 0; k--) a.push(parseInt(m, 36)); } return a; };
+  R.pack = objs => { let m = 0, b = 1; for (const o of objs) for (const k in o) { if (o[k]) m |= b; b *= 2; } return m; };
+  R.unpack = (objs, m) => { let b = 1; for (const o of objs) for (const k in o) { o[k] = !!(Math.floor(m / b) % 2); b *= 2; } };
+  R.snap = keys => { const o = {}; for (const k of keys) { try { const v = LS.getItem(k); if (v == null || v.length < 6000) o[k] = v; } catch (_) {} } return o; };
+  function store() {                                   // save the run being recorded (never touches the game's own save)
+    const r = R.rec; if (!r || r.masks.length < MINF) return;
+    try {
+      const o = R.all(), L = (o[FILE] || []).filter(x => x && x.id !== r.id);
+      L.unshift({ id: r.id, date: r.id, level: r.level, lv: r.lv, frames: r.masks.length, data: rle(r.masks), taps: r.taps, sync: r.sync.join(';'),
+                  won: r.won, seed: r.seed, ctx: r.ctx, st: r.st, post: r.post, skip: r.skip });
+      let n = 0; o[FILE] = L.filter(x => x.fav || ++n <= 3);
+      let s = JSON.stringify(o);
+      while (s.length > 150000) {                      // too big: drop the oldest run that isn't a ⭐ favorite
+        let old = null;
+        for (const k in o) (o[k] || []).forEach(x => { if (!x.fav && x.id !== r.id && (!old || x.id < old.x.id)) old = { k, x }; });
+        if (!old) break;
+        o[old.k] = o[old.k].filter(x => x !== old.x); s = JSON.stringify(o);
+      }
+      LS.setItem('gfReplays', s);
+    } catch (_) {}
+  }
+  R.finish = () => { if (R.rec) { R.rec.taps = R.rec.taps.filter(t => t[0] < R.rec.masks.length); store(); R.rec = null; } R.on = false; };
+  R.begin = (lv, skip) => {                            // the game calls this at the very top of its level start
+    const H = R.hooks; if (!H) return;
+    if (R.play) { if (!R.on) { R.on = true; R.starting = true; seed = R.play.seed; } else R.end(); return; }
+    if (R.rec) { if (R.inUpd) R.rec.masks.pop(); R.finish(); }
+    if (R.inUpd) R.skip = true;                        // the rest of this frame belongs to the old run
+    R.rec = { id: Date.now(), lv, skip: !!skip, level: '', seed: (realRand() * 1e9) | 0, ctx: H.ctx(), st: H.st(), post: null, masks: [], taps: [], sync: [], won: false, wonAt: 0 };
+    R.f = 0; R.on = true; R.starting = true; seed = R.rec.seed;
+  };
+  R.tick = () => {                                     // before each update(): false = don't update (replay is over)
+    const H = R.hooks, P = R.play;
+    if (R.done) return false;
+    if (P) {
+      if (!R.on) return false;
+      if (R.f >= P.masks.length) { R.end(); return false; }
+      if (R.f === 0 && P.post) H.setPost(P.post);
+      R.starting = false; frameSeed(R.f); H.setIn(P.masks[R.f]);
+      if (H.setTap) { const t = P.taps && P.taps.find(t => t[0] === R.f); H.setTap(t ? { x: t[1], y: t[2] } : null); }
+      R.inUpd = true; return true;
+    }
+    if (R.rec) {
+      const r = R.rec;
+      if (R.f === 0) { r.post = H.post(); r.level = H.label(); }
+      R.starting = false; frameSeed(R.f); r.masks.push(H.getIn());
+      const t = H.getTap && H.getTap(); if (t) r.taps.push([R.f, Math.round(t.x), Math.round(t.y)]);
+    }
+    R.inUpd = true; return true;
+  };
+  R.after = () => {                                    // after each update()
+    const H = R.hooks; R.inUpd = false;
+    if (R.skip) { R.skip = false; return; }
+    if (R.play) {
+      if (!R.on || R.done) return;
+      if (R.f % 30 === 0 && R.desync < 0 && R.play.syncA[R.f / 30] !== undefined && R.play.syncA[R.f / 30] !== H.pos()) R.desync = R.f;
+      R.f++; return;
+    }
+    const r = R.rec; if (!r) return;
+    if (R.f % 30 === 0) r.sync.push(H.pos());
+    R.f++;
+    if (!H.alive()) { r.masks.pop(); R.finish(); return; }
+    if (H.won() && !r.won) { r.won = true; r.wonAt = R.f; }
+    if ((r.won && R.f - r.wonAt > 150) || R.f >= MAXF) { R.finish(); return; }
+    if (R.f % 600 === 0) store();                      // keep it safe even if the game window is closed
+  };
+  const bye = () => { if (R.rec) store(); };
+  addEventListener('pagehide', bye); document.addEventListener('visibilitychange', () => { if (document.hidden) bye(); });
+  // ---------- playing a replay ----------
+  function ui(html, end) {
+    let d = document.getElementById('rsUI');
+    if (!d) { d = document.createElement('div'); d.id = 'rsUI'; document.body.appendChild(d); }
+    d.innerHTML = '<style>#tp{display:none!important}</style><div style="position:fixed;top:6px;left:50%;transform:translateX(-50%);z-index:9999;background:#d50000;color:#fff;font:bold 17px Arial,sans-serif;padding:5px 14px;border-radius:14px;box-shadow:0 2px 8px #0008;pointer-events:none">🎬 REPLAY' +
+      (R.speed < 1 ? ' 🐢' : R.speed > 1 ? ' ⏩' : '') + '</div>' + (html ? '<div style="position:fixed;inset:0;z-index:9998;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45)"><div style="background:#fff8e1;border:6px solid #b71c1c;border-radius:24px;padding:22px 34px;text-align:center;font:bold 30px Arial,sans-serif;color:#4e342e">' + html +
+      (end ? '<br><button id="rsAgain" style="margin-top:14px;font:bold 26px Arial,sans-serif;padding:10px 24px;border-radius:16px;border:0;background:#ffca28;cursor:pointer">🔁 Watch again</button>' : '') + '</div></div>' : '');
+    const b = document.getElementById('rsAgain'); if (b) b.onclick = () => location.reload();
+  }
+  R.end = () => { if (R.done) return; R.done = true; ui('🎬 The End!' + (R.play.won ? '<br>⭐ Level cleared! ⭐' : ''), true); };
+  if (rn != null) {
+    const P = (R.all()[FILE] || [])[+rn];
+    const sp = +q.get('speed'); R.speed = sp >= 0.1 && sp <= 4 ? sp : 1;
+    if (P) { R.play = P; P.masks = unrle(P.data); P.syncA = (P.sync || '').split(';'); }
+    const mem = Object.assign({}, P && P.st);          // the saves from when it was recorded; nothing gets saved for real
+    const SP = Storage.prototype, g = SP.getItem, s = SP.setItem, rm = SP.removeItem;
+    SP.getItem = function (k) { return this === LS && k in mem ? mem[k] : g.call(this, k); };
+    SP.setItem = function (k, v) { if (this === LS) mem[k] = String(v); else s.call(this, k, v); };
+    SP.removeItem = function (k) { if (this === LS) mem[k] = null; else rm.call(this, k); };
+    for (const t of ['keydown', 'keyup', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'pointerdown', 'pointerup', 'click', 'contextmenu'])
+      addEventListener(t, e => { if (!(e.target && e.target.closest && e.target.closest('#rsUI'))) { e.stopImmediatePropagation(); if (t === 'keydown' || t === 'pointerdown') try { R.hooks && R.hooks.wake(); } catch (_) {} } }, true);
+  }
+  R.boot = () => {                                     // the game calls this at the end of its script
+    if (rn == null) return;
+    const H = R.hooks, P = R.play;
+    ui(P ? '' : '📼 This replay is gone!<br><span style="font-size:20px">Play again to make a new one.</span>', false);
+    if (!P) { R.done = true; return; }
+    try { H.wake(); } catch (_) {}
+    H.setCtx(P.ctx); H.start(P.lv, P.skip);
+  };
+  return R;
+})();
+</script>
 <style>
   html, body { height: 100%; }
   body {
@@ -399,6 +515,7 @@ function compileSong(name, def) {
 // ---- the scheduler: looks ahead and books notes a little early, so the timing is rock steady ----
 let song = 'title', songPos = 0, nextT = 0, songOut = null, SONGS = {};
 function setSong(name) {
+  if (typeof JB_SONG !== 'undefined' && JB_SONG) name = JB_SONG;      // 🎶 jukebox mode keeps playing the song the book asked for
   if (song === name) return;
   song = name; songPos = 0; nextT = 0;
   if (songOut && actx) {                               // fade the old song out (no pops)
@@ -568,6 +685,8 @@ SONG_DEFS.victory = { bpm: 150, base: 69, style: 'march', kc: 2, form: ['I', 'C'
 // 🌈 RAINBOW MORPH ZONE: the main theme as a sparkly funk remix
 SONG_DEFS.rainbow = { bpm: 128, base: 69, style: 'funk', kc: 3, swing: 0.08, inst: { lead: 'bell', harm: 'square', pad: 'organ', bass: 'slap', arp: 'bell', arpOct: 1, leadVol: 1.2 }, sec: SONG_DEFS.title.sec };
 for (const k in SONG_DEFS) SONGS[k] = compileSong(k, SONG_DEFS[k]);
+const JB_SONG = (window.JUKEBOX && window.JUKEBOX.song && SONG_DEFS[window.JUKEBOX.song]) ? window.JUKEBOX.song : null;   // 🎶 the book's Music Factory can ask for any song (?song=boss)
+if (JB_SONG) song = JB_SONG;
 
 // ---------- The 6 worlds ----------
 // Level tokens (built left to right, see buildLevel):
@@ -876,6 +995,7 @@ function newPlayer(x, y, morph = 0) {
 }
 function groundY(c) { for (let r = 0; r < ROWS; r++) if (solidAt(c, r)) return r * T; return 11 * T; }
 function startStage(i, skipStory) {
+  RS.begin(i, skipStory);                              // 🎬 a new run starts recording here
   stageId = i; curStage = STAGES[i]; theme = worldOf(curStage); lvlDir = curStage.mirror ? -1 : 1;
   shots = []; marks = []; particles = []; boss = null; helpers = []; crystal = null;
   if (curStage.kind === 'boss') { buildArena(curStage.world); boss = makeBoss(curStage.world); player = newPlayer(3 * T, 10 * T); }
@@ -1881,17 +2001,38 @@ function drawBoss(b) {
   ctx.save();
   if (b.hurtT > 0 && Math.floor(t / 3) % 2) ctx.globalAlpha = 0.5;
   if (b.state === 'dying') { ctx.globalAlpha = Math.max(0, b.t / 150); }
-  if (b.kind === 'hawk') {                             // 🦅 STORM HAWK: a big blue-grey bird with lightning wings
-    const flap = b.state === 'tired' ? 0 : Math.sin(t * 0.25) * 22;
-    ctx.fillStyle = '#546e7a';
-    ctx.beginPath(); ctx.moveTo(x + w * 0.35, y + h * 0.4); ctx.lineTo(x - 30, y + h * 0.1 - flap); ctx.lineTo(x + 5, y + h * 0.6); ctx.fill();
-    ctx.beginPath(); ctx.moveTo(x + w * 0.65, y + h * 0.4); ctx.lineTo(x + w + 30, y + h * 0.1 - flap); ctx.lineTo(x + w - 5, y + h * 0.6); ctx.fill();
-    ctx.strokeStyle = '#fff176'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x - 20, y + h * 0.15 - flap); ctx.lineTo(x, y + h * 0.3); ctx.lineTo(x - 6, y + h * 0.35); ctx.lineTo(x + 14, y + h * 0.5); ctx.stroke();
-    ellipse(x + w / 2, y + h * 0.55, w * 0.38, h * 0.42, '#78909c'); ellipse(x + w / 2, y + h * 0.65, w * 0.24, h * 0.28, '#eceff1');
-    circle(x + w / 2 + f * 30, y + h * 0.28, 22, '#78909c');
-    ctx.fillStyle = '#ffb300'; ctx.beginPath(); ctx.moveTo(x + w / 2 + f * 44, y + h * 0.22); ctx.lineTo(x + w / 2 + f * 66, y + h * 0.32); ctx.lineTo(x + w / 2 + f * 44, y + h * 0.38); ctx.fill();
-    circle(x + w / 2 + f * 36, y + h * 0.24, 6, '#fff'); circle(x + w / 2 + f * 38, y + h * 0.24, 3, '#000');
-    ctx.fillStyle = '#ffb300'; ctx.fillRect(x + w * 0.4, y + h - 6, 6, 12); ctx.fillRect(x + w * 0.56, y + h - 6, 6, 12);
+  if (b.kind === 'hawk') {                             // 🦅 STORM HAWK: a RED-TAILED HAWK (Ben asked!): broad feathered wings, hooked beak, fierce brow, fan tail, talons, lightning on the wings
+    const tired = b.state === 'tired', fl = tired ? -0.6 : Math.sin(t * 0.25);
+    ctx.save(); ctx.translate(x + w / 2, y + h / 2); ctx.scale(f < 0 ? -1 : 1, 1);   // draw facing right, flip for left
+    const wing = (sx, sy, col, edge, lift, len) => {      // a wing: shoulder -> 5 long "finger" feathers
+      const tipY = sy - lift, pts = [];
+      for (let k = 0; k < 5; k++) { const a = k / 4; pts.push([sx - 12 - len * (0.55 + 0.45 * a), tipY + a * 26 + (k % 2 ? 6 : 0)]); }
+      ctx.fillStyle = col; ctx.strokeStyle = edge; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(sx + 6, sy); ctx.quadraticCurveTo(sx - 10, tipY - 12, pts[0][0], pts[0][1]);
+      for (let k = 1; k < 5; k++) { const [px, py] = pts[k]; ctx.lineTo(px + 10, py - 6); ctx.lineTo(px, py); }
+      ctx.quadraticCurveTo(sx - 20, sy + 26, sx + 6, sy + 14); ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.strokeStyle = 'rgba(0,0,0,.25)'; ctx.lineWidth = 1.5;               // feather lines
+      for (let k = 0; k < 5; k++) { ctx.beginPath(); ctx.moveTo(sx - 4, sy + 6); ctx.lineTo(pts[k][0] + 8, pts[k][1] - 4); ctx.stroke(); }
+      ctx.strokeStyle = '#fff176'; ctx.lineWidth = 3; ctx.beginPath();      // ⚡ a lightning streak on the wing
+      ctx.moveTo(sx - len * 0.25, tipY + 6); ctx.lineTo(sx - len * 0.42, tipY + 16); ctx.lineTo(sx - len * 0.36, tipY + 18); ctx.lineTo(sx - len * 0.6, tipY + 30); ctx.stroke();
+    };
+    wing(-6, -8, '#4e342e', '#2d1b14', 22 + fl * 34, 92);                  // far wing (behind)
+    ctx.fillStyle = '#d84315'; ctx.strokeStyle = '#6d2a0c'; ctx.lineWidth = 2;   // fan tail: the famous rusty RED tail
+    ctx.beginPath(); ctx.moveTo(-30, 6); for (let k = 0; k < 5; k++) { const a = -0.45 + k * 0.22; ctx.lineTo(-30 - Math.cos(a) * 46, 10 + Math.sin(a) * 40); ctx.lineTo(-30 - Math.cos(a + 0.11) * 40, 10 + Math.sin(a + 0.11) * 36); } ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = '#3e2723'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(-30, 10, 36, Math.PI - 0.62, Math.PI + 0.36); ctx.stroke();   // thin dark band near the tip
+    ctx.fillStyle = '#ffb300'; ctx.strokeStyle = '#5d4037'; ctx.lineWidth = 2;   // legs + talons
+    for (const lx of [-4, 12]) { ctx.fillRect(lx - 3, 22, 6, 14); for (const c of [-6, 0, 6]) { ctx.beginPath(); ctx.moveTo(lx, 34); ctx.quadraticCurveTo(lx + c * 1.4, 40, lx + c * 1.8, 44); ctx.stroke(); } }
+    ellipse(0, 6, 40, 25, '#6d4c41', -0.22); ellipse(10, 12, 24, 16, '#fff3e0', -0.3);   // brown body + cream chest
+    ctx.strokeStyle = '#5d4037'; ctx.lineWidth = 2.5; for (let k = 0; k < 4; k++) { ctx.beginPath(); ctx.moveTo(2 + k * 7, 4 + (k % 2) * 4); ctx.lineTo(4 + k * 7, 10 + (k % 2) * 4); ctx.stroke(); }   // chest streaks
+    circle(36, -14, 18, '#5d4037'); ellipse(42, -6, 10, 7, '#fff3e0');          // dark brown head + pale throat
+    ctx.fillStyle = '#37474f'; ctx.strokeStyle = '#1c262b'; ctx.lineWidth = 2;   // dark hooked beak
+    ctx.beginPath(); ctx.moveTo(48, -20); ctx.quadraticCurveTo(66, -20, 66, -6); ctx.quadraticCurveTo(64, 0, 59, -2); ctx.quadraticCurveTo(60, -8, 50, -8); ctx.closePath(); ctx.fill(); ctx.stroke();
+    circle(49, -17, 4.5, '#ffca28'); circle(49, -15, 1.6, '#1c262b');   // yellow cere + nostril
+    if (tired) { ctx.strokeStyle = '#263238'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(40, -16, 5, 0.2, Math.PI - 0.2); ctx.stroke(); }
+    else { circle(40, -17, 6.5, '#ffcc80'); circle(41.5, -17, 3.4, '#000'); circle(42.5, -18.5, 1.2, '#fff'); }
+    ctx.fillStyle = '#2d1b14'; ctx.beginPath(); ctx.moveTo(30, -25); ctx.lineTo(50, -24); ctx.lineTo(44, -20); ctx.lineTo(32, -21); ctx.closePath(); ctx.fill();   // fierce brow
+    wing(4, -4, '#795548', '#2d1b14', 30 + fl * 38, 104);                    // near wing (in front)
+    ctx.restore();
   } else if (b.kind === 'crab') {                      // 🦀 CRYSTAL CRAB KING
     ellipse(x + w / 2, y + h * 0.6, w / 2, h * 0.4, '#e91e63');
     for (let k = 0; k < 4; k++) { ctx.fillStyle = ['#80deea', '#b388ff', '#e1bee7', '#80deea'][k]; ctx.beginPath(); ctx.moveTo(x + 30 + k * 28, y + h * 0.3); ctx.lineTo(x + 40 + k * 28, y - 14 - (k % 2) * 12); ctx.lineTo(x + 50 + k * 28, y + h * 0.3); ctx.fill(); }
@@ -2145,10 +2286,29 @@ function draw() {
 }
 
 // ---------- Main loop (steady speed on every screen) ----------
+// 🎬 Replay Studio hooks (see the RS script at the top)
+RS.hooks = {
+  ctx: () => ({ frame, cheat, lookIdx, mapSel }),
+  setCtx: c => { frame = c.frame; cheat = c.cheat; lookIdx = c.lookIdx; mapSel = c.mapSel; },
+  st: () => Object.assign(RS.snap(['gfBundles']), { robojump4: JSON.stringify(save) }),
+  start: (lv, skip) => startStage(lv, skip),
+  post: () => ({ frame, camX }),
+  setPost: p => { frame = p.frame; camX = p.camX; },
+  getIn: () => RS.pack([keys, press]),
+  setIn: m => RS.unpack([keys, press], m),
+  getTap: () => tap, setTap: t => { tap = t; },
+  pos: () => player ? Math.round(player.x) + ',' + Math.round(player.y) : '',
+  alive: () => state === 'play' || state === 'talk' || state === 'oops' || state === 'clear',
+  won: () => state === 'clear',
+  label: () => curStage ? curStage.label + ' ' + curStage.name : '',
+  wake: () => wakeAudio(),
+};
+RS.boot();
+
 let last = performance.now(), acc = 0;
 function loop(now) {
-  acc += Math.min(100, now - last); last = now;
-  while (acc >= 1000 / 60) { update(); acc -= 1000 / 60; }
+  acc += Math.min(100, now - last) * RS.speed; last = now;
+  while (acc >= 1000 / 60) { if (RS.tick()) { try { update(); } finally { RS.after(); } } acc -= 1000 / 60; }
   playMusic();
   draw();
   requestAnimationFrame(loop);

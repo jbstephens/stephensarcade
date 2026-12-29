@@ -18,6 +18,174 @@
 //   - Reads game controllers (like 8BitDo) on any device and sends the same key presses.
 //   - Wakes up game sounds on the iPad (Safari only allows sound after a real tap).
 //   - Add ?touch=1 to the address to see the touch controls on a laptop.
+//   - 📛 Player name: if the book's My Name button saved a name (localStorage.gfPlayerName), games say/show it instead of "Ben" (window.GF_NAME).
+//   - Jukebox mode (game.html?jukebox=1&song=NAME): the book's 🎶 Jukebox plays a game's REAL music in a hidden copy of the game.
+// ---------- 🎶 Jukebox mode ----------
+// The book makes a hidden <iframe src="game.html?jukebox=1"> and calls JUKEBOX.start(code) to turn on the game's own music.
+// In this mode nothing is ever saved (no trophies, fish, coins...), nothing shows, no talking, no pop-ups, no touch pad,
+// and all the game's sound goes into the book's speaker (book.jbOut = { ctx, out }), so the book can stop it any time.
+(function () {
+  if (!/[?&]jukebox=1(&|#|$)/.test(location.search)) return;
+  const J = window.JUKEBOX = { song: decodeURIComponent((/[?&]song=([^&#]*)/.exec(location.search) || [])[1] || '') };
+  try { const P = Storage.prototype, no = function () {}; P.setItem = no; P.removeItem = no; P.clear = no; } catch (_) {}   // never save
+  let book = null; try { if (window.parent !== window && window.parent.jbOut) book = window.parent; } catch (_) {}
+  J.book = book;
+  try { window.parent = { closeGame() {} }; } catch (_) {}            // the game can't close the book's game window
+  window.alert = function () {}; window.confirm = function () { return false; }; window.prompt = function () { return null; };
+  // hidden frames may not get animation frames, so the game's loop runs on a plain timer instead (the music is booked ahead)
+  window.requestAnimationFrame = function (cb) { return setTimeout(function () { cb(performance.now()); }, 33); };
+  window.cancelAnimationFrame = function (id) { clearTimeout(id); };
+  try { const st = document.createElement('style'); st.textContent = 'html { visibility: hidden !important; }'; document.head.appendChild(st); } catch (_) {}
+  // the game's sound goes into the book's speaker: a stand-in for the book's AudioContext whose "destination" is the book's jbOut
+  J.makeCtx = function () {
+    const o = book && book.jbOut; if (!o || !o.ctx) return null;
+    const ctx = o.ctx, side = {};
+    return new Proxy(ctx, {
+      get(t, k) {
+        if (k === 'destination') return o.out;
+        if (k === 'close' || k === 'suspend') return function () { return Promise.resolve(); };   // the book's speaker stays on
+        if (Object.prototype.hasOwnProperty.call(side, k)) return side[k];
+        const v = Reflect.get(t, k, t); return typeof v === 'function' ? v.bind(t) : v;
+      },
+      set(t, k, v) { side[k] = v; return true; },
+    });
+  };
+  // the book calls this to start the music: the code runs in the game's own scope, so it can reach the game's music variables
+  J.start = function (code) { J.started = true; return (0, eval)(String(code)); };
+})();
+// ---------- 🛡️ no scary sound blasts ----------
+// If a game makes sounds before Ben taps (Chrome keeps the speaker paused until then), they used to pile up
+// and ALL play at once when the speaker woke up: a loud, scary burst. Now sounds made while the speaker is
+// paused are skipped, and no more than a handful of sounds can start in the same split-second.
+(function () {
+  try {
+    const started = new WeakSet(), recent = new WeakMap();
+    const guard = function (proto) {
+      if (!proto || proto.__gfGuard) return; proto.__gfGuard = true;
+      const start = proto.start, stop = proto.stop;
+      proto.start = function (...a) {
+        const c = this.context;
+        if (c && window.OfflineAudioContext && c instanceof OfflineAudioContext) { started.add(this); return start.apply(this, a); }   // 🎞️ recording a sound track (never plays out loud): don't skip anything
+        if (c && c.state && c.state !== 'running' && !(navigator.userActivation && navigator.userActivation.isActive)) return;                 // speaker still asleep: skip, don't save it up
+        if (c) {                                                            // too many sounds at the very same moment: skip the extras
+          const now = performance.now(); let r = recent.get(c);
+          if (!r || now - r.t > 120) { r = { t: now, n: 0 }; recent.set(c, r); }
+          if (++r.n > 48) return;
+        }
+        started.add(this); return start.apply(this, a);
+      };
+      proto.stop = function (...a) { if (!started.has(this)) return; try { return stop.apply(this, a); } catch (_) {} };
+    };
+    if (window.AudioScheduledSourceNode) guard(AudioScheduledSourceNode.prototype);
+    else { if (window.OscillatorNode) guard(OscillatorNode.prototype); if (window.AudioBufferSourceNode) guard(AudioBufferSourceNode.prototype); }
+  } catch (_) {}
+})();
+// ---------- 📛 "What should we call you?" ----------
+// The book's 📛 My Name button saves a name in localStorage.gfPlayerName (only on this device). When it's set (and isn't "Ben"),
+// every game says that name instead of "Ben": in talking, on the canvas, in the page's words, input hints and the tab title.
+// "Ben's" becomes "Mia's" and "BEN" becomes "MIA". Games can read window.GF_NAME (always set; "Ben" when no name is saved).
+(function () {
+  let name = '';
+  try { name = String(localStorage.getItem('gfPlayerName') || '').replace(/\s+/g, ' ').trim().slice(0, 16); } catch (_) {}
+  window.GF_NAME = name || 'Ben';
+  const RE = /\b(Ben|BEN)\b/g, up = name.toUpperCase();
+  const isBook = window.GF_BOOK || window.GF_NOSWAP || /(arcade|index)\.html$|\/$/.test(location.pathname);   // GF_NOSWAP: Ben's own pages (his letter, his art museum) always say Ben   // the book does its own names (it keeps "Ben's idea!" credits)
+  if (!name || name === 'Ben' || window.JUKEBOX || isBook || /\b(Ben|BEN)\b/.test(name + ' ' + up)) return;
+  const has = s => typeof s === 'string' && (s.indexOf('Ben') >= 0 || s.indexOf('BEN') >= 0);
+  const fix = s => has(s) ? s.replace(RE, m => (m === 'BEN' ? up : name)) : s;
+  window.GF_NAMEIFY = fix;
+  // 🎨 words drawn on a canvas (fast: only strings that contain Ben/BEN are touched)
+  try {
+    const C = window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype;
+    if (C && !C.__gfName) {
+      C.__gfName = true;
+      ['fillText', 'strokeText'].forEach(k => {
+        const orig = C[k];
+        C[k] = function (t, x, y, w) {
+          if (has(t)) t = fix(t);
+          return arguments.length > 3 ? orig.call(this, t, x, y, w) : orig.call(this, t, x, y);
+        };
+      });
+      const mt = C.measureText;   // so centered / right-lined-up words still fit
+      C.measureText = function (t) { return mt.call(this, has(t) ? fix(t) : t); };
+    }
+  } catch (_) {}
+  // 📄 words in the page, input hints, the tab title
+  const SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1 };
+  const typing = el => { const a = document.activeElement; return a && el && (a === el || (a.isContentEditable && a.contains(el))); };
+  const doText = n => {
+    const p = n.parentNode; if (!p || SKIP[p.nodeName] || !has(n.data)) return;
+    if (typing(p)) return;
+    const v = fix(n.data); if (v !== n.data) n.data = v;
+  };
+  const doEl = el => {
+    if (el.nodeType !== 1 || SKIP[el.nodeName]) return;
+    for (const a of ['placeholder', 'title', 'alt', 'aria-label']) { const v = el.getAttribute(a); if (has(v)) el.setAttribute(a, fix(v)); }
+    if ((el.nodeName === 'INPUT' || el.nodeName === 'TEXTAREA') && !typing(el)) {
+      const v = el.getAttribute('value'); if (has(v)) el.setAttribute('value', fix(v));
+      if (has(el.value) && el.value !== fix(el.value)) el.value = fix(el.value);
+    }
+  };
+  const walk = root => {
+    if (!root) return;
+    if (root.nodeType === 3) { doText(root); return; }
+    if (root.nodeType !== 1 || SKIP[root.nodeName]) return;
+    doEl(root);
+    const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode: n => (n.nodeType === 1 && SKIP[n.nodeName] ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+    });
+    let n; while ((n = tw.nextNode())) { if (n.nodeType === 3) doText(n); else doEl(n); }
+  };
+  const fixTitle = () => { if (has(document.title)) document.title = fix(document.title); };
+  const start = () => {
+    walk(document.body); fixTitle();
+    try {
+      new MutationObserver(list => {
+        for (const m of list) {
+          if (m.type === 'characterData') doText(m.target);
+          else if (m.type === 'attributes') doEl(m.target);
+          else for (const a of m.addedNodes) walk(a);
+          if (m.target && (m.target.nodeName === 'TITLE' || (m.target.parentNode && m.target.parentNode.nodeName === 'TITLE'))) fixTitle();
+        }
+      }).observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['placeholder', 'title', 'alt', 'aria-label', 'value'] });
+    } catch (_) {}
+  };
+  if (document.body) start(); else addEventListener('DOMContentLoaded', start);
+})();
+// ---------- 🔊 talking voices that keep working ----------
+// Chrome only lets a page talk after a tap IN THAT PAGE, and games inside the book are their own little page.
+// So a game borrows the book's voice (the book already got Ben's tap). If the voice gets stuck, it un-sticks it and tries again.
+(function () {
+  try {
+    if (window.JUKEBOX) {   // 🎶 jukebox mode: the game stays quiet (only its music plays)
+      const quiet = { speak() {}, cancel() {}, pause() {}, resume() {}, getVoices() { return []; }, speaking: false, pending: false, paused: false,
+        addEventListener() {}, removeEventListener() {}, onvoiceschanged: null };
+      Object.defineProperty(window, 'speechSynthesis', { configurable: true, get: () => quiet });
+      return;
+    }
+    let synth = window.speechSynthesis, Utt = window.SpeechSynthesisUtterance;
+    try { if (window.parent !== window && parent.speechSynthesis && parent.location.host === location.host) { synth = parent.speechSynthesis; Utt = parent.SpeechSynthesisUtterance; } } catch (_) {}
+    if (!synth || !Utt) return;
+    const realSpeak = synth.speak.bind(synth);
+    const voice = {
+      speak(u) {
+        try { if (window.GF_NAMEIFY && u && typeof u.text === 'string') u.text = window.GF_NAMEIFY(u.text); } catch (_) {}   // 📛 say the player's name
+        const wasIdle = !synth.speaking && !synth.pending;
+        let started = false;
+        try { u.addEventListener('start', () => { started = true; }); } catch (_) {}
+        realSpeak(u);
+        if (wasIdle) setTimeout(() => { if (!started && (synth.speaking || synth.pending)) { synth.cancel(); setTimeout(() => realSpeak(u), 60); } }, 2500);   // stuck? un-stick it once
+      },
+      cancel() { synth.cancel(); }, pause() { synth.pause(); }, resume() { synth.resume(); },
+      getVoices() { return synth.getVoices(); },
+      get speaking() { return synth.speaking; }, get pending() { return synth.pending; }, get paused() { return synth.paused; },
+      addEventListener(t, f) { synth.addEventListener(t, f); }, removeEventListener(t, f) { synth.removeEventListener(t, f); },
+      get onvoiceschanged() { return synth.onvoiceschanged; }, set onvoiceschanged(f) { synth.onvoiceschanged = f; },
+    };
+    Object.defineProperty(window, 'speechSynthesis', { configurable: true, get: () => voice });
+    window.SpeechSynthesisUtterance = Utt;
+  } catch (_) {}
+})();
 (function () {
   const T = window.TOUCHPAD || {}, hasPad = T.dpad || T.south || T.east || T.west || T.north;
   // tap-only games get no START / BACK pills unless they ask for them
@@ -26,7 +194,8 @@
 
   // ---------- 👾 Glitch Mode: a secret from the Game Factory book's Glitch Hole makes every game look glitchy ----------
   let glitchOn = false; try { glitchOn = localStorage.getItem('gfGlitch') === 'true'; } catch (_) {}
-  if (glitchOn && !/(arcade|index)\.html$|\/$/.test(location.pathname)) {
+  const JB = window.JUKEBOX;   // 🎶 jukebox mode: no glitch pictures, no touch pad, no controllers
+  if (glitchOn && !JB && !/(arcade|index)\.html$|\/$/.test(location.pathname)) {
     const st = document.createElement('style');
     st.textContent = `canvas { animation: tpGlitch 2.2s infinite steps(1); }
       @keyframes tpGlitch { 0%, 100% { transform: none; filter: none; }
@@ -63,7 +232,110 @@
     };
     if (document.body) addFx(); else addEventListener('DOMContentLoaded', addFx);
   }
-  const isTouch = forced || (navigator.maxTouchPoints > 0 && matchMedia('(pointer: coarse)').matches);
+
+  // ---------- ⬇️ "More below" signs: laptops hide scroll bars, so show when a panel (or the page) has more buttons further down ----------
+  if (!JB && !/(arcade|index)\.html$|\/$/.test(location.pathname)) {
+    const st = document.createElement('style');
+    st.textContent = `.tpScroll::-webkit-scrollbar { width: 12px; } .tpScroll::-webkit-scrollbar-thumb { background: #ff9800; border-radius: 8px; border: 2px solid #fff; }
+      .tpScroll::-webkit-scrollbar-track { background: rgba(0,0,0,.08); border-radius: 8px; }
+      .tpMore { position: fixed; z-index: 99990; transform: translateX(-50%); background: #ff9800; color: #fff; font: bold 15px system-ui, sans-serif;
+        padding: 5px 14px; border-radius: 999px; border: 3px solid #fff; box-shadow: 0 3px 8px rgba(0,0,0,.35); cursor: pointer; white-space: nowrap;
+        animation: tpBob 1s ease-in-out infinite; -webkit-user-select: none; user-select: none; }
+      @keyframes tpBob { 50% { margin-top: -5px; } }
+      @media print { .tpMore { display: none !important; } }`;
+    document.head.appendChild(st);
+    const pills = new Map();   // scrolling box → its sign
+    const pageBox = () => document.scrollingElement || document.documentElement;
+    const scrolls = el => { const s = getComputedStyle(el); return /(auto|scroll)/.test(s.overflowY); };
+    const check = () => {
+      if (!document.body) return;
+      const H = innerHeight, live = new Set();
+      const boxes = [...document.body.querySelectorAll('div, section, main, aside, nav, ul, form')].filter(el => el.scrollHeight - el.clientHeight > 30 && el.clientHeight > 120 && scrolls(el));
+      const pg = pageBox(), bs = getComputedStyle(document.body).overflowY, hs = getComputedStyle(document.documentElement).overflowY;
+      if (bs !== 'hidden' && hs !== 'hidden' && pg.scrollHeight - H > 30) boxes.push(pg);
+      for (const el of boxes) {
+        const isPage = el === pg, r = isPage ? { top: 0, bottom: H, left: 0, width: innerWidth } : el.getBoundingClientRect();
+        if (!isPage && (r.width < 80 || r.bottom < 60 || r.top > H - 60 || getComputedStyle(el).visibility === 'hidden')) continue;
+        if (!isPage) {   // skip boxes hidden under a title screen or pop-up
+          const hit = document.elementFromPoint(r.left + r.width / 2, Math.min(r.bottom, H) - 20);
+          if (hit && !el.contains(hit) && !hit.classList.contains('tpMore')) continue;
+          el.classList.add('tpScroll');
+        }
+        const left = el.scrollHeight - el.clientHeight - el.scrollTop;
+        if (left <= 30) continue;
+        live.add(el);
+        let p = pills.get(el);
+        if (!p) {
+          p = document.createElement('div'); p.className = 'tpMore'; p.textContent = '⬇️ More below ⬇️';
+          p.addEventListener('click', e => { e.stopPropagation(); el.scrollBy({ top: el.clientHeight * 0.7, behavior: 'smooth' }); });
+          document.body.appendChild(p); pills.set(el, p);
+        }
+        p.style.left = (r.left + r.width / 2) + 'px';
+        p.style.top = (Math.min(r.bottom, H) - 42) + 'px';
+      }
+      for (const [el, p] of pills) if (!live.has(el)) { p.remove(); pills.delete(el); }
+    };
+    let t = 0; const soon = () => { if (!t) t = setTimeout(() => { t = 0; check(); }, 120); };
+    addEventListener('scroll', soon, true); addEventListener('resize', soon); addEventListener('click', soon, true);
+    addEventListener('load', soon); setInterval(check, 1500);
+  }
+  // ---------- 🖨️ Print fix: Chrome's print preview fails ("Print preview failed") when one page has lots of emoji in its
+  // picture. Just for printing: emoji-only labels become little pictures of the same emoji, emoji inside words are left
+  // out if there are still too many, and see-through parts holding emoji turn solid. Everything goes back after printing.
+  if (!JB) {
+    const NS = 'http://www.w3.org/2000/svg', EMO = /\p{Extended_Pictographic}(?:️|‍\p{Extended_Pictographic})*️?/gu, HAS = /\p{Extended_Pictographic}/u;
+    const LIMIT = 10;                    // up to this many emoji labels on a page print fine
+    const pics = {};
+    const pic = ch => {
+      if (pics[ch]) return pics[ch];
+      const c = document.createElement('canvas'); c.width = c.height = 96; const x = c.getContext('2d');
+      x.font = '78px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+      x.fillText(ch, 48, 54); return (pics[ch] = c.toDataURL('image/png'));
+    };
+    let undo = null;
+    const solid = () => {
+      if (undo) return; undo = [];
+      const texts = [...document.querySelectorAll('svg text')].filter(t => HAS.test(t.textContent));
+      if (texts.length <= LIMIT) { undo = []; return; }
+      const left = [];
+      for (const t of texts) {
+        for (let a = t; a && a.tagName && a.tagName.toLowerCase() !== 'svg'; a = a.parentElement) {   // solid, not see-through
+          const at = a.getAttribute('opacity'); if (at === null) continue;
+          undo.push(() => a.setAttribute('opacity', at)); a.removeAttribute('opacity');
+        }
+        const txt = t.textContent, list = txt.match(EMO) || [];
+        let b = null; try { b = t.getBBox(); } catch (_) {}
+        if (txt.replace(EMO, '').trim() === '' && b && b.width > 0) {     // an emoji-only label → pictures
+          const fs = parseFloat(getComputedStyle(t).fontSize) || b.height, size = fs * 1.05, total = size * list.length;
+          const cx = b.x + b.width / 2, cy = b.y + b.height / 2, tr = t.getAttribute('transform');
+          list.forEach((ch, i) => {
+            const im = document.createElementNS(NS, 'image');
+            im.setAttribute('href', pic(ch)); im.setAttribute('width', size); im.setAttribute('height', size);
+            im.setAttribute('x', cx - total / 2 + i * size); im.setAttribute('y', cy - size / 2);
+            if (tr) im.setAttribute('transform', tr);
+            t.parentNode.insertBefore(im, t); undo.push(() => im.remove());
+          });
+          const d = t.style.display; t.style.display = 'none'; undo.push(() => { t.style.display = d; });
+        } else left.push(t);
+      }
+      if (left.length > LIMIT) for (const t of left) {          // still too many: print those words without their emoji
+        const w = document.createTreeWalker(t, NodeFilter.SHOW_TEXT);
+        for (let n = w.nextNode(); n; n = w.nextNode()) {
+          const old = n.data; if (!HAS.test(old)) continue;
+          n.data = old.replace(EMO, '').replace(/^ +/, ''); undo.push(() => { n.data = old; });
+        }
+      }
+    };
+    const restore = () => { if (!undo) return; for (let i = undo.length - 1; i >= 0; i--) try { undo[i](); } catch (_) {} undo = null; };
+    addEventListener('beforeprint', solid);
+    addEventListener('afterprint', restore);
+    const realPrint = window.print;   // also fix things up right before a game's own Print button opens the print window
+    if (typeof realPrint === 'function') window.print = function () {
+      solid(); const t0 = Date.now();
+      try { return realPrint.apply(window, arguments); } finally { if (Date.now() - t0 > 400) setTimeout(restore, 0); }   // Chrome waits in print(); iPad uses afterprint
+    };
+  }
+  const isTouch = !JB && (forced || (navigator.maxTouchPoints > 0 && matchMedia('(pointer: coarse)').matches));
 
   // ---------- pretend key presses ----------
   const down = new Set();
@@ -76,7 +348,7 @@
   // ---------- sound on iPad: resume every AudioContext after a real tap ----------
   const AC = window.AudioContext || window.webkitAudioContext, contexts = [];
   if (AC) {
-    const Wrapped = function (...a) { const c = new AC(...a); contexts.push(c); return c; };
+    const Wrapped = function (...a) { const j = JB && JB.makeCtx(); if (j) return j; const c = new AC(...a); contexts.push(c); return c; };
     Wrapped.prototype = AC.prototype;
     window.AudioContext = window.webkitAudioContext = Wrapped;
     const wake = () => contexts.forEach(c => { if (c.state !== 'running') c.resume(); });
@@ -236,6 +508,6 @@
     }
     requestAnimationFrame(poll);
   }
-  addEventListener('gamepadconnected', () => { if (!poll.on) { poll.on = true; requestAnimationFrame(poll); } });
+  addEventListener('gamepadconnected', () => { if (!poll.on && !JB) { poll.on = true; requestAnimationFrame(poll); } });
   addEventListener('blur', () => { for (const k of [...down]) press(k, false); padDown.clear(); });
 })();

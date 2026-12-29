@@ -31,7 +31,123 @@
   try { nav.__gfPadFilter = true; } catch (e) {}
 })();
 </script>
-<script src="touchpad.js?v=2"></script>
+<script src="touchpad.js?v=12"></script>
+<script>
+// 🎬 REPLAY STUDIO: each run is saved as the keys held on every frame (from the level start), so the Game Factory book
+// can play it back exactly. Gameplay Math.random uses a seeded dice during recording/replay so it happens the same way.
+// Saved in localStorage.gfReplays = { [file]: [ {id, date, level, lv, frames, data, taps, sync, won, fav, seed, ctx, st, post} ] } (newest first).
+// ?replay=N plays back run N with no keys, no saving and no trophies (&speed=0.33|1|2). The game sets RS.hooks.
+const RS = (() => {
+  const FILE = 'platformer.html', MAXF = 60 * 60 * 5, MINF = 180;
+  const q = new URLSearchParams(location.search), rn = q.get('replay');
+  const R = { FILE, on: false, inUpd: false, starting: false, skip: false, speed: 1, rec: null, play: null, f: 0, desync: -1, done: false, hooks: null };
+  const LS = window.localStorage, realRand = Math.random;
+  let seed = 1;
+  const rng = () => { seed = (seed + 0x6D2B79F5) | 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  Math.random = () => R.on && (R.inUpd || R.starting) ? rng() : realRand();
+  const frameSeed = f => { seed = ((R.rec || R.play).seed * 7919 + f * 104729) | 0; };
+  R.all = () => { try { const o = JSON.parse(LS.getItem('gfReplays') || '{}'); return o && typeof o === 'object' ? o : {}; } catch (_) { return {}; } };
+  const rle = a => { const o = []; for (let i = 0; i < a.length;) { let j = i; while (j < a.length && a[j] === a[i]) j++; o.push(a[i].toString(36) + (j - i > 1 ? '*' + (j - i).toString(36) : '')); i = j; } return o.join(','); };
+  const unrle = s => { const a = []; if (s) for (const p of s.split(',')) { const [m, n] = p.split('*'); for (let k = n ? parseInt(n, 36) : 1; k > 0; k--) a.push(parseInt(m, 36)); } return a; };
+  R.pack = objs => { let m = 0, b = 1; for (const o of objs) for (const k in o) { if (o[k]) m |= b; b *= 2; } return m; };
+  R.unpack = (objs, m) => { let b = 1; for (const o of objs) for (const k in o) { o[k] = !!(Math.floor(m / b) % 2); b *= 2; } };
+  R.snap = keys => { const o = {}; for (const k of keys) { try { const v = LS.getItem(k); if (v == null || v.length < 6000) o[k] = v; } catch (_) {} } return o; };
+  function store() {                                   // save the run being recorded (never touches the game's own save)
+    const r = R.rec; if (!r || r.masks.length < MINF) return;
+    try {
+      const o = R.all(), L = (o[FILE] || []).filter(x => x && x.id !== r.id);
+      L.unshift({ id: r.id, date: r.id, level: r.level, lv: r.lv, frames: r.masks.length, data: rle(r.masks), taps: r.taps, sync: r.sync.join(';'),
+                  won: r.won, seed: r.seed, ctx: r.ctx, st: r.st, post: r.post, skip: r.skip });
+      let n = 0; o[FILE] = L.filter(x => x.fav || ++n <= 3);
+      let s = JSON.stringify(o);
+      while (s.length > 150000) {                      // too big: drop the oldest run that isn't a ⭐ favorite
+        let old = null;
+        for (const k in o) (o[k] || []).forEach(x => { if (!x.fav && x.id !== r.id && (!old || x.id < old.x.id)) old = { k, x }; });
+        if (!old) break;
+        o[old.k] = o[old.k].filter(x => x !== old.x); s = JSON.stringify(o);
+      }
+      LS.setItem('gfReplays', s);
+    } catch (_) {}
+  }
+  R.finish = () => { if (R.rec) { R.rec.taps = R.rec.taps.filter(t => t[0] < R.rec.masks.length); store(); R.rec = null; } R.on = false; };
+  R.begin = (lv, skip) => {                            // the game calls this at the very top of its level start
+    const H = R.hooks; if (!H) return;
+    if (R.play) { if (!R.on) { R.on = true; R.starting = true; seed = R.play.seed; } else R.end(); return; }
+    if (R.rec) { if (R.inUpd) R.rec.masks.pop(); R.finish(); }
+    if (R.inUpd) R.skip = true;                        // the rest of this frame belongs to the old run
+    R.rec = { id: Date.now(), lv, skip: !!skip, level: '', seed: (realRand() * 1e9) | 0, ctx: H.ctx(), st: H.st(), post: null, masks: [], taps: [], sync: [], won: false, wonAt: 0 };
+    R.f = 0; R.on = true; R.starting = true; seed = R.rec.seed;
+  };
+  R.tick = () => {                                     // before each update(): false = don't update (replay is over)
+    const H = R.hooks, P = R.play;
+    if (R.done) return false;
+    if (P) {
+      if (!R.on) return false;
+      if (R.f >= P.masks.length) { R.end(); return false; }
+      if (R.f === 0 && P.post) H.setPost(P.post);
+      R.starting = false; frameSeed(R.f); H.setIn(P.masks[R.f]);
+      if (H.setTap) { const t = P.taps && P.taps.find(t => t[0] === R.f); H.setTap(t ? { x: t[1], y: t[2] } : null); }
+      R.inUpd = true; return true;
+    }
+    if (R.rec) {
+      const r = R.rec;
+      if (R.f === 0) { r.post = H.post(); r.level = H.label(); }
+      R.starting = false; frameSeed(R.f); r.masks.push(H.getIn());
+      const t = H.getTap && H.getTap(); if (t) r.taps.push([R.f, Math.round(t.x), Math.round(t.y)]);
+    }
+    R.inUpd = true; return true;
+  };
+  R.after = () => {                                    // after each update()
+    const H = R.hooks; R.inUpd = false;
+    if (R.skip) { R.skip = false; return; }
+    if (R.play) {
+      if (!R.on || R.done) return;
+      if (R.f % 30 === 0 && R.desync < 0 && R.play.syncA[R.f / 30] !== undefined && R.play.syncA[R.f / 30] !== H.pos()) R.desync = R.f;
+      R.f++; return;
+    }
+    const r = R.rec; if (!r) return;
+    if (R.f % 30 === 0) r.sync.push(H.pos());
+    R.f++;
+    if (!H.alive()) { r.masks.pop(); R.finish(); return; }
+    if (H.won() && !r.won) { r.won = true; r.wonAt = R.f; }
+    if ((r.won && R.f - r.wonAt > 150) || R.f >= MAXF) { R.finish(); return; }
+    if (R.f % 600 === 0) store();                      // keep it safe even if the game window is closed
+  };
+  const bye = () => { if (R.rec) store(); };
+  addEventListener('pagehide', bye); document.addEventListener('visibilitychange', () => { if (document.hidden) bye(); });
+  // ---------- playing a replay ----------
+  function ui(html, end) {
+    let d = document.getElementById('rsUI');
+    if (!d) { d = document.createElement('div'); d.id = 'rsUI'; document.body.appendChild(d); }
+    d.innerHTML = '<style>#tp{display:none!important}</style><div style="position:fixed;top:6px;left:50%;transform:translateX(-50%);z-index:9999;background:#d50000;color:#fff;font:bold 17px Arial,sans-serif;padding:5px 14px;border-radius:14px;box-shadow:0 2px 8px #0008;pointer-events:none">🎬 REPLAY' +
+      (R.speed < 1 ? ' 🐢' : R.speed > 1 ? ' ⏩' : '') + '</div>' + (html ? '<div style="position:fixed;inset:0;z-index:9998;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45)"><div style="background:#fff8e1;border:6px solid #b71c1c;border-radius:24px;padding:22px 34px;text-align:center;font:bold 30px Arial,sans-serif;color:#4e342e">' + html +
+      (end ? '<br><button id="rsAgain" style="margin-top:14px;font:bold 26px Arial,sans-serif;padding:10px 24px;border-radius:16px;border:0;background:#ffca28;cursor:pointer">🔁 Watch again</button>' : '') + '</div></div>' : '');
+    const b = document.getElementById('rsAgain'); if (b) b.onclick = () => location.reload();
+  }
+  R.end = () => { if (R.done) return; R.done = true; ui('🎬 The End!' + (R.play.won ? '<br>⭐ Level cleared! ⭐' : ''), true); };
+  if (rn != null) {
+    const P = (R.all()[FILE] || [])[+rn];
+    const sp = +q.get('speed'); R.speed = sp >= 0.1 && sp <= 4 ? sp : 1;
+    if (P) { R.play = P; P.masks = unrle(P.data); P.syncA = (P.sync || '').split(';'); }
+    const mem = Object.assign({}, P && P.st);          // the saves from when it was recorded; nothing gets saved for real
+    const SP = Storage.prototype, g = SP.getItem, s = SP.setItem, rm = SP.removeItem;
+    SP.getItem = function (k) { return this === LS && k in mem ? mem[k] : g.call(this, k); };
+    SP.setItem = function (k, v) { if (this === LS) mem[k] = String(v); else s.call(this, k, v); };
+    SP.removeItem = function (k) { if (this === LS) mem[k] = null; else rm.call(this, k); };
+    for (const t of ['keydown', 'keyup', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'pointerdown', 'pointerup', 'click', 'contextmenu'])
+      addEventListener(t, e => { if (!(e.target && e.target.closest && e.target.closest('#rsUI'))) { e.stopImmediatePropagation(); if (t === 'keydown' || t === 'pointerdown') try { R.hooks && R.hooks.wake(); } catch (_) {} } }, true);
+  }
+  R.boot = () => {                                     // the game calls this at the end of its script
+    if (rn == null) return;
+    const H = R.hooks, P = R.play;
+    ui(P ? '' : '📼 This replay is gone!<br><span style="font-size:20px">Play again to make a new one.</span>', false);
+    if (!P) { R.done = true; return; }
+    try { H.wake(); } catch (_) {}
+    H.setCtx(P.ctx); H.start(P.lv, P.skip);
+  };
+  return R;
+})();
+</script>
 <style>
   html, body { height: 100%; }
   body {
@@ -49,6 +165,7 @@
 const C = document.getElementById('game'), ctx = C.getContext('2d');
 const W = 960, H = 520, T = 40;
 const GRAV = 0.6, SPEED = 4.5, JUMP = 13, SPRING = 19, MAXFALL = 15;
+let MID = midIs();   // 🌙 Midnight Mode (see MIDNIGHT MODE below): pictures + gentle music only, gameplay never changes
 
 // Map key:  # metal ground   = tech blocks   o coin   E alien   ^ zappy spikes
 //           B jump pad   C beacon checkpoint   P start
@@ -194,9 +311,84 @@ const LEVELS = [
       "###############################################################################################",
       "###############################################################################################",
     ]
+  },
+  // 🚀 3 NEW PLACES (added after the secret level, so old replays keep their level numbers). They open after Mothership Max.
+  {
+    // 🫧 NEW PLACE: only after beating Mothership Max. Gimmick: bounce bubbles (*)
+    name: 'Bubble Moon', fresh: true, deco: 'bubbles', pop: 'bubble', tip: '🫧 Jump on the bubbles to bounce up high!', sky: ['#061a2e', '#1f6a8a'], grass: '#80deea',
+    dirt: '#5f8fa8', hill: '#123d52', hill2: '#1a5670', planet: '#f48fb1', mid: { dirt: '#3a5478', grass: '#b2ebf2' },
+    boss: { type: 'blob', name: 'Bubble Gloop', look: 'bubble', hp: 4 },
+    map: [
+      "",
+      "",
+      "",
+      "                                  o o o",
+      "                                 =======                  o o o",
+      "                                                         =======                    o",
+      "",
+      "         o o         o                       o                       o",
+      "        =====                 *",
+      "                     *                       *                       *              *",
+      "   P    o o o  E          o o         E           C    B    E           o o o  ^^       E   o o",
+      "####################   #####################   #####################   #############################",
+      "####################   #####################   #####################   #############################",
+    ]
+  },
+  {
+    // 🔧 NEW PLACE. Gimmick: moving belts (> pushes right, < pushes left)
+    name: 'Rocket Junkyard', fresh: true, deco: 'junk', tip: '➡️ Moving belts push you! Walk the other way to go slow.', sky: ['#120d06', '#5a3a1a'], grass: '#ffb74d',
+    dirt: '#7a6a5a', hill: '#2e2216', hill2: '#45331f', planet: '#4fc3f7', mid: { dirt: '#4a4a62', grass: '#ffe0b2' },
+    boss: { type: 'crab', name: 'Junkyard Pinch', look: 'junk', hp: 4 },
+    map: [
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "              o o                 o o o                                o o o",
+      "             =====               <<<<<<                               >>>>>>",
+      "",
+      "   P  o o   o o oE          o     E       ^^    o o E o         C       E  o           ^^ o o   E o o",
+      "##########>>>>>>>>>>####   ####<<<<<<<<<#######>>>>>>>>>##   #######<<<<<<<<<<###   ##>>>>>>>>##########",
+      "########################   ###############################   ####################   ####################",
+    ]
+  },
+  {
+    // 🎪 NEW PLACE (the last one). Belts + sliders + balloons + a jump pad, then the NEW boss Captain Carousel
+    name: 'Comet Carnival', fresh: true, deco: 'carnival', pop: 'balloon', tip: '🎪 The Comet Carnival! Belts, sliders AND balloons!', sky: ['#1a0510', '#7a1f3a'], grass: '#ffea00',
+    dirt: '#7a4a6a', hill: '#3a0f22', hill2: '#5a1a36', planet: '#40c4ff', mid: { dirt: '#4a3a66', grass: '#fff59d' },
+    boss: { type: 'carousel', name: 'Captain Carousel', hp: 5 },
+    map: [
+      "",
+      "",
+      "",
+      "                                                                                 o o o",
+      "                                                                                =======",
+      "",
+      "                                                                                          o o",
+      "                     o                    o    o o",
+      "                                o o o         =====                 o o o",
+      "                     *                                                                  *",
+      "   P     o o oE          o o    ~~~       ^^   E    C   E  o o      ~~~     E B           E         o o oE",
+      "########>>>>>>>>####   #######       #################<<<<<<<<<###       #####################   #############",
+      "####################   #######       #############################       #####################   #############",
+    ]
   }
 ];
 const MAIN_LEVELS = 6;   // the secret level comes after these
+const NEW_START = 7;     // 🚀 the 3 new places are LEVELS[7..9]
+let winKind = 'main';    // which YOU WIN screen: 'main' (beat Mothership Max) or 'new' (beat all 3 new places)
+let newOpenC = null;
+function newOpen() {     // the new places open once you've beaten Mothership Max (the Robo Champ trophy), so old saves get them too
+  if (newOpenC === null || frame % 60 === 0) { try { const t = JSON.parse(localStorage.getItem('gfTrophies') || '{}') || {}; newOpenC = !!(t.roboWin || t.rj1Places); } catch (_) { newOpenC = false; } }
+  return newOpenC;
+}
+function startNew() { askNewT = 0; jumpPressed = false; newOpenC = true; levelIndex = NEW_START; loadLevel(NEW_START); }
+const NEWW_BTN = { x: 330, y: 382, w: 300, h: 44 };   // 🚀 title: go to the new places
+const L1_BTN = { x: 16, y: 14, w: 270, h: 40 };       // 🔁 win screen: play Level 1 again (top left, away from the secret code)
+// Map key for the new places:  * bounce bubble / balloon   ~ sliding platform   > < moving belts
 function sticker(id) { try { const s = JSON.parse(localStorage.getItem('gfStickers') || '{}'); if (!s[id]) { s[id] = 1; localStorage.setItem('gfStickers', JSON.stringify(s)); stickerNew = 90; } } catch (_) {} }   // for the Sticker Book in the Game Factory book
 let stickerNew = 0;
 const bossSticker = name => sticker('robojump-' + name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''));
@@ -299,6 +491,13 @@ try { goldOn = !!(JSON.parse(localStorage.getItem('gfGold') || '{}') || {}).robo
 const isGold = () => goldOn && goldOpen();
 const gc = (c, g) => goldDraw ? g : c;                 // normal color, or the gold one while drawing Gold Robo
 const GOLD_BTN = { x: 704, y: 296, w: 240, h: 70 };    // the gold on/off button on the title screen
+// 🆕 NEW GAME (title screen): tap the button or press N, then tap / press N again to confirm (cancels by itself after 3 s)
+const NEW_BTN = { x: 724, y: 376, w: 200, h: 44 };
+let askNewT = 0;
+function newGame() {                                    // starts the whole adventure over from level 1 (trophies, stickers, keys, coins in the bank, looks and music stay)
+  askNewT = 0; jumpPressed = false; totalCoins = 0; levelCoins = 0; secretBack = 0; levelIndex = 0; loadLevel(0);
+}
+function newGameTap() { if (askNewT > 0) newGame(); else { askNewT = 180; try { sfx.coin(); } catch (_) {} } }
 function toggleGold() {
   if (!goldOpen()) { goldNope = 120; return; }
   goldOn = !goldOn;
@@ -326,6 +525,7 @@ function goldSparkles(x, y, w, h) {                    // little twinkles pop up
 let actx = null;
 function note(freq, start, dur, wave = 'square', vol = 0.12, slideTo = null) {
   if (!actx) return;
+  if (MID) vol = Math.min(vol * 0.6, 0.08);           // 🌙 everything is quieter at night
   const t = actx.currentTime + start;
   const o = actx.createOscillator(), g = actx.createGain();
   o.type = wave; o.frequency.setValueAtTime(freq, t);
@@ -347,33 +547,157 @@ const sfx = {
   bossHit: () => { note(300, 0, 0.3, 'square', 0.15, 60); note(900, 0, 0.1, 'sine', 0.1); },
   bossDie: () => { for (let i = 0; i < 8; i++) note(400 - i * 40, i * 0.08, 0.15, 'sawtooth', 0.08); },
   land:   () => note(80, 0, 0.5, 'triangle', 0.25, 40),
+  pop:    () => note(500, 0, 0.14, 'sine', 0.13, 1300),
   win:    () => [523, 659, 784, 1047, 784, 1047].forEach((f, i) => note(f, i * 0.12, 0.2, 'square', 0.1)),
 };
 
 // ---------- Music ----------
-let musicOn = true, nextNoteTime = 0, step = 0;
-const CHORDS = [[69, 72, 76], [65, 69, 72], [60, 64, 67], [67, 71, 74]];
-const ARP = CHORDS.flatMap(([a, b, c]) => [a, b, c, a + 12, c, b, a, b]);
-const MELODY = [
-  81,0,0,0, 79,0,76,0, 77,0,0,0, 76,0,72,0, 76,0,0,0, 74,0,72,0, 74,0,0,0, 0,0,0,0,
-  81,0,0,0, 84,0,83,0, 81,0,0,0, 77,0,76,0, 79,0,0,0, 76,0,72,0, 71,0,0,0, 0,0,0,0,
-];
-const BASS = CHORDS.flatMap(([r]) => [r - 24, 0, 0, 0, r - 24, 0, r - 12, 0]);
+// 🎶 Every world has its OWN song, plus a boss song and an even BIGGER final-boss song.
+// A song: bpm (mbpm = the slower 🌙 lullaby speed), bar = steps per chord (8 = march, 6 = waltz), ch = chords,
+// mel = melody (MIDI notes, 0 = rest), arp = chord-tone pattern (0 root, 1 third, 2 fifth, 3-5 an octave up, 6 two up, -1 rest),
+// bass (1 low root, 2 root, 3 low fifth), kick/tick = soft drum taps (never noise), pad = soft held chord,
+// intro = the boss's "here it comes!" sting, keyUp = key change in the boss's last phase.
+// Music never uses Math.random, so replays stay exactly the same.
 const midi = n => 440 * Math.pow(2, (n - 69) / 12);
+const beats = a => a.flatMap(n => [n, 0]);   // quarter notes -> steps
+function mnote(f, t, dur, wave, vol, att, glide) {   // a soft-start music note (no sudden loud clicks)
+  if (!actx || !vol) return;
+  if (MID) vol = Math.min(vol * 0.6, 0.08);
+  const s = actx.currentTime + t, o = actx.createOscillator(), g = actx.createGain();
+  o.type = wave; o.frequency.setValueAtTime(f * (glide || 1), s);
+  if (glide) o.frequency.exponentialRampToValueAtTime(f, s + Math.min(0.12, dur * 0.5));
+  att = Math.min(att || 0.012, dur * 0.4);
+  g.gain.setValueAtTime(0.0001, s); g.gain.linearRampToValueAtTime(vol * Math.pow(0.001 / vol, att / dur), s + att);   // a quick fade-in, then the same fade-out as before
+  g.gain.exponentialRampToValueAtTime(0.001, s + dur);
+  o.connect(g); g.connect(actx.destination);
+  o.start(s); o.stop(s + dur + 0.02);
+}
+const tone = (c, i) => i < 3 ? c[i] : i < 6 ? c[i - 3] + 12 : c[0] + 24;
+let musicOn = true, nextNoteTime = 0, step = 0, curSong = '', musKey = 0;
+const JB_SONG = (window.JUKEBOX && window.JUKEBOX.song) || '';   // 🎶 the book's Music Factory can ask for a song (?song=boss, ?song=finalboss, ?song=<world>); normal play never sets it
+function songNow() {
+  if (JB_SONG) return SONGS[JB_SONG] ? JB_SONG : 'main';
+  if (bossState === 'fight') return levelIndex === MAIN_LEVELS - 1 ? 'finalboss' : 'boss';   // 👑 the last boss has its OWN song
+  if (state === 'title' || state === 'win') return 'main';
+  return WORLD_SONGS[levelIndex] || 'main';
+}
 function playMusic() {
   if (!actx || !musicOn) return;
-  const fight = bossState === 'fight';
-  const stepDur = 60 / (fight ? 165 : 130) / 2, shift = fight ? -3 : 0;
+  const id = songNow(), S = SONGS[id], night = MID;
+  if (id !== curSong) { curSong = id; step = 0; musKey = 0; }
+  const stepDur = 60 / (night ? S.mbpm : S.bpm) / 2, bar = S.bar || 8, intro = S.introLen || 0;
   if (nextNoteTime < actx.currentTime) nextNoteTime = actx.currentTime + 0.05;
   while (nextNoteTime < actx.currentTime + 0.2) {
     const t = nextNoteTime - actx.currentTime;
-    const m = MELODY[step % MELODY.length], b = BASS[step % BASS.length], a = ARP[step % ARP.length];
-    note(midi(a + shift), t, stepDur * 0.8, 'triangle', 0.035);
-    if (m) note(midi(m + shift), t, stepDur * 3, 'sine', 0.07);
-    if (b) note(midi(b + shift), t, stepDur * 0.9, 'triangle', 0.09);
+    if (step < intro) {                                  // ⚡ boss intro sting: rising chords + a soft drum roll
+      S.intro.forEach(([at, ns, len]) => {
+        if (at !== step) return;
+        ns.forEach(n => mnote(midi(n), t, stepDur * len, night ? 'sine' : 'triangle', night ? 0.025 : 0.028, night ? 0.08 : 0.04));
+        mnote(midi(ns[0] - 12), t, stepDur * len, night ? 'sine' : 'triangle', 0.05, 0.04);
+      });
+      if (!night && S.roll && S.roll.includes(step)) mnote(65, t, 0.14, 'sine', 0.035, 0.006, 2.2);
+    } else {
+      const k = step - intro, mlen = S.mel.length, j = k % bar;
+      if (j === 0 && S.keyUp) {                          // 🔑 last phase = key change (the music jumps up!)
+        const last = boss ? boss.hp <= Math.ceil(boss.maxHp / 3) : Math.floor(k / mlen) % 2 === 1;
+        musKey = last ? S.keyUp : 0;
+      }
+      const sh = musKey, c = S.ch[Math.floor(k / bar) % S.ch.length];
+      const m = S.mel[k % mlen], a = S.arp ? S.arp[j % S.arp.length] : -1, b = S.bass[j % S.bass.length];
+      if (a >= 0) {
+        if (!night) mnote(midi(tone(c, a) + sh), t, stepDur * (S.al || 0.8), S.aw || 'triangle', S.av === undefined ? 0.035 : S.av);
+        else if (k % 2 === 0) mnote(midi(tone(c, a) + sh), t, stepDur * 1.6, 'sine', 0.025);   // 🌙 soft music-box sparkle
+      }
+      if (S.pad && j === 0) c.forEach(n => mnote(midi(n + sh), t, stepDur * bar, 'sine', S.pad, stepDur * 2));
+      if (m) {
+        if (S.stutter && !night && k % 64 === 60) for (let q = 0; q < 4; q++) mnote(midi(m + sh + 12), t + q * stepDur / 4, stepDur / 5, 'square', 0.03);   // glitchy stutter!
+        else mnote(midi(m + sh), t, stepDur * (S.ml || 3), night ? 'sine' : S.mw || 'sine', S.mv || 0.07, 0.012, night ? 0 : S.glide);
+        if (S.dbl && !night) mnote(midi(m + sh - 12), t, stepDur * (S.ml || 3), 'triangle', S.dbl);
+      }
+      if (b) mnote(midi((b === 1 ? c[0] - 24 : b === 2 ? c[0] - 12 : c[2] - 24) + sh), t, stepDur * (S.bl || 0.9),
+                   night ? 'sine' : S.bw || 'triangle', night ? 0.05 : S.bv || 0.09);
+      if (!night && S.kick && S.kick[j % S.kick.length]) mnote(65, t, 0.16, 'sine', S.kv || 0.045, 0.006, 2.2);
+      if (!night && S.tick && S.tick[j % S.tick.length]) mnote(midi(96), t, 0.035, 'triangle', S.tv || 0.012, 0.003);
+    }
     nextNoteTime += stepDur; step++;
   }
 }
+const BOSS_BEAT = { bpm: 168, mbpm: 100, arp: [0, 2, 3, 2, 0, 2, 3, 2], av: 0.022, bass: [1, 2, 1, 2, 1, 2, 1, 2], bv: 0.05, bl: 0.8,
+  kick: [1, 0, 0, 0, 1, 0, 0, 0], kv: 0.035, tick: [0, 0, 1, 0, 0, 0, 1, 0], mw: 'triangle', mv: 0.06, ml: 2.5, dbl: 0.02, keyUp: 2, introLen: 16, roll: [8, 10, 12, 13, 14, 15] };
+const SONGS = {
+  // 🌕 Moon Base (and the title screen): the Robo Jump main theme
+  main: { bpm: 130, mbpm: 84, ch: [[69, 72, 76], [65, 69, 72], [60, 64, 67], [67, 71, 74]],
+    arp: [0, 1, 2, 3, 2, 1, 0, 1], bass: [1, 0, 0, 0, 1, 0, 2, 0], mel: [
+    81,0,0,0, 79,0,76,0, 77,0,0,0, 76,0,72,0, 76,0,0,0, 74,0,72,0, 74,0,0,0, 0,0,0,0,
+    81,0,0,0, 84,0,83,0, 81,0,0,0, 77,0,76,0, 79,0,0,0, 76,0,72,0, 71,0,0,0, 0,0,0,0] },
+  // 💎 Crystal Planet: "Crystal Chimes", sparkly bell arpeggios in E major
+  crystal: { bpm: 120, mbpm: 78, ch: [[64, 68, 71], [61, 64, 68], [57, 61, 64], [59, 63, 66]],
+    arp: [3, 4, 5, 4, 3, 5, 4, 2], aw: 'sine', av: 0.03, al: 1.2, mw: 'triangle', mv: 0.06, ml: 2.5,
+    bass: [1, 0, 0, 2, 0, 0, 1, 0], bv: 0.08, mel: [
+    76,0,80,0, 83,0,80,0, 80,0,0,0, 76,0,73,0, 76,0,0,73, 76,0,81,0, 78,0,0,0, 0,0,0,0,
+    83,0,0,80, 83,0,88,0, 85,0,0,0, 83,0,80,0, 81,0,80,0, 78,0,76,0, 75,0,0,0, 71,0,0,0] },
+  // 🛰️ Star Station: "Floating in Space", slow and dreamy with soft held chords
+  station: { bpm: 100, mbpm: 66, ch: [[62, 65, 69], [58, 62, 65], [65, 69, 72], [60, 64, 67]],
+    arp: [0, 2, 3, 5, 3, 2, 0, 2], aw: 'sine', av: 0.03, al: 1.5, pad: 0.01, mw: 'sine', mv: 0.06, ml: 5,
+    bass: [1, 0, 0, 0, 0, 0, 0, 0], bl: 6, bv: 0.065, mel: [
+    74,0,0,0, 0,0,77,0, 74,0,0,0, 70,0,0,0, 72,0,0,0, 77,0,81,0, 79,0,0,0, 0,0,0,0,
+    81,0,0,0, 79,0,77,0, 74,0,0,0, 77,0,0,0, 76,0,0,0, 72,0,0,0, 74,0,0,0, 0,0,0,0] },
+  // 🌋 Lava Planet: "Hot Rock Hop", a bouncy drum song
+  lava: { bpm: 150, mbpm: 92, ch: [[57, 60, 64], [55, 59, 62], [53, 57, 60], [55, 59, 62]],
+    arp: [0, -1, 2, -1, 0, -1, 2, -1], av: 0.02, mw: 'triangle', mv: 0.065, ml: 1.5,
+    bass: [1, 0, 2, 0, 1, 2, 0, 2], bv: 0.075, bl: 0.8, kick: [1, 0, 0, 0, 1, 0, 0, 1], kv: 0.05, tick: [0, 0, 1, 0, 0, 0, 1, 0], mel: [
+    69,0,72,0, 76,0,72,0, 74,0,71,0, 67,0,71,0, 72,0,69,0, 65,0,69,72, 71,0,0,0, 74,0,0,0,
+    76,0,76,0, 79,0,76,0, 74,0,74,0, 79,0,74,0, 72,0,74,0, 76,0,77,0, 79,0,0,0, 71,0,0,0] },
+  // ❄️ Ice Comet: "Snowflake Waltz", a twinkly 1-2-3 waltz
+  ice: { bpm: 132, mbpm: 84, bar: 6, ch: [[67, 71, 74], [64, 67, 71], [60, 64, 67], [62, 66, 69]],
+    arp: [-1, 3, 5, 4, 6, 5], aw: 'sine', av: 0.028, al: 1.4, mw: 'sine', mv: 0.06, ml: 4,
+    bass: [1, 0, 0, 0, 3, 0], bv: 0.065, bl: 1.6, mel: [
+    74,0,79,0,83,0, 86,0,0,0,83,0, 84,0,0,0,79,0, 81,0,0,0,0,0,
+    83,0,81,0,79,0, 76,0,0,0,79,0, 81,0,0,0,78,0, 79,0,0,0,0,0] },
+  // 👽 Alien Mothership: "Sneaky Saucers", a spooky-silly alien march with wobbly notes
+  mothership: { bpm: 120, mbpm: 78, ch: [[64, 67, 71], [60, 64, 67], [64, 67, 71], [59, 63, 66]],
+    arp: [0, 2, 1, 2, 0, 2, 1, 2], aw: 'sine', av: 0.03, mw: 'sine', mv: 0.06, ml: 2.5, glide: 0.95,
+    bass: [1, 0, 2, 0, 1, 0, 2, 0], bv: 0.07, kick: [1, 0, 0, 0, 0, 0, 0, 0], kv: 0.04, mel: [
+    71,0,0,70, 71,0,76,0, 72,0,0,0, 71,0,67,0, 71,0,0,70, 71,0,79,0, 78,0,0,0, 75,0,0,0,
+    76,0,79,0, 83,0,82,0, 79,0,0,0, 76,0,72,0, 71,0,74,0, 76,0,79,0, 78,0,0,0, 0,0,0,0] },
+  // 🪙 Coin Galaxy (secret): "Jingle Jackpot", with the coin sound hidden in the tune
+  coins: { bpm: 140, mbpm: 88, ch: [[60, 64, 67], [57, 60, 64], [53, 57, 60], [55, 59, 62]],
+    arp: [3, 4, 5, 6, 5, 4, 3, 4], aw: 'sine', av: 0.025, mw: 'triangle', mv: 0.06, ml: 2,
+    bass: [1, 0, 2, 0, 1, 0, 2, 0], bv: 0.08, tick: [0, 0, 1, 0, 0, 0, 1, 0], mel: [
+    72,0,76,0, 79,0,84,0, 83,0,88,0, 84,0,0,0, 81,0,77,0, 81,0,84,0, 83,0,88,0, 86,0,0,0,
+    84,0,83,0, 84,0,79,0, 76,0,79,0, 81,0,84,0, 86,0,84,0, 81,0,77,0, 79,0,83,0, 84,0,0,0] },
+  // 🫧 Bubble Moon: "Bubble Pop Hop", G major, soft bloopy bubble notes
+  bubble: { bpm: 124, mbpm: 80, ch: [[67, 71, 74], [64, 67, 71], [60, 64, 67], [62, 66, 69]],
+    arp: [3, -1, 4, -1, 5, -1, 4, -1], aw: 'sine', av: 0.028, al: 1, mw: 'sine', mv: 0.06, ml: 2, glide: 0.94,
+    bass: [1, 0, 0, 0, 2, 0, 0, 0], bv: 0.075, mel: [
+    79,0,0,83, 86,0,83,0, 79,0,0,0, 76,0,0,0, 76,0,79,0, 84,0,83,0, 81,0,0,0, 0,0,0,0,
+    83,0,0,81, 79,0,83,0, 86,0,0,0, 88,0,86,0, 84,0,83,0, 81,0,79,0, 78,0,81,0, 79,0,0,0] },
+  // 🔧 Rocket Junkyard: "Clank Clank Shuffle", a tappy, clanky shuffle (soft drum taps, never noise)
+  junkyard: { bpm: 128, mbpm: 82, ch: [[57, 60, 64], [62, 66, 69], [57, 60, 64], [59, 62, 66]],
+    arp: [0, -1, 2, -1, 3, -1, 2, 1], av: 0.022, mw: 'triangle', mv: 0.06, ml: 1.5,
+    bass: [1, 0, 2, 0, 1, 0, 3, 0], bv: 0.075, bl: 0.6, kick: [1, 0, 0, 0, 1, 0, 0, 0], kv: 0.04, tick: [0, 1, 0, 1, 0, 1, 0, 1], tv: 0.01, mel: [
+    69,0,72,0, 74,0,0,72, 74,0,78,0, 76,0,74,0, 72,0,69,0, 67,0,69,0, 71,0,0,0, 74,0,0,0,
+    76,0,0,74, 72,0,74,0, 78,0,0,76, 74,0,72,0, 72,0,74,0, 76,0,72,0, 69,0,0,0, 0,0,0,0] },
+  // 🎪 Comet Carnival: "Comet Carnival Calliope", a jolly oom-pah-pah in F major
+  carnival: { bpm: 136, mbpm: 86, ch: [[65, 69, 72], [65, 69, 72], [60, 64, 67], [60, 64, 67], [58, 62, 65], [65, 69, 72], [60, 64, 67], [65, 69, 72]],
+    arp: [-1, -1, 3, -1, -1, -1, 4, -1], av: 0.03, al: 1, mw: 'triangle', mv: 0.06, ml: 2.2,
+    bass: [1, 0, 0, 0, 3, 0, 0, 0], bv: 0.08, kick: [1, 0, 0, 0, 1, 0, 0, 0], kv: 0.035, tick: [0, 0, 1, 0, 0, 0, 1, 0], tv: 0.01, mel: [
+    72,0,77,0, 76,0,77,0, 81,0,0,0, 77,0,72,0, 76,0,79,0, 77,0,76,0, 74,0,0,0, 72,0,0,0,
+    74,0,77,0, 82,0,81,0, 81,0,77,0, 72,0,77,0, 79,0,76,0, 72,0,76,0, 77,0,0,0, 0,0,0,0] },
+  // 👹 Boss: "Robo Rumble", D minor, a driving beat + heroic tune; a chromatic rising sting first, key change at the end
+  boss: Object.assign({}, BOSS_BEAT, { ch: [[62, 65, 69], [58, 62, 65], [60, 64, 67], [57, 61, 64]],
+    intro: [[0, [62, 65, 69], 3], [3, [63, 67, 70], 3], [6, [64, 68, 71], 2], [8, [57, 61, 64, 69], 8]], mel: [
+    74,0,0,74, 77,0,74,0, 77,0,79,0, 81,0,0,0, 79,0,0,76, 72,0,76,0, 73,0,0,0, 76,0,0,0,
+    81,0,0,79, 77,0,74,0, 82,0,0,81, 79,0,77,0, 79,0,81,0, 84,0,79,0, 81,0,0,0, 73,0,76,0] }),
+  // 👑 Final boss (Mothership Max): "Last Stand on the Mothership", A minor, faster, bigger, with soft held chords
+  finalboss: Object.assign({}, BOSS_BEAT, { bpm: 176, mbpm: 92, pad: 0.012, dbl: 0.024,
+    ch: [[57, 60, 64], [53, 57, 60], [60, 64, 67], [55, 59, 62], [57, 60, 64], [53, 57, 60], [55, 59, 62], [52, 56, 59]],
+    intro: [[0, [57, 60, 64], 3], [3, [58, 62, 65], 3], [6, [59, 62, 66], 2], [8, [52, 56, 59, 64], 8]], mel: [
+    76,0,0,76, 81,0,0,83, 84,0,0,0, 81,0,77,0, 79,0,0,79, 84,0,0,86, 88,0,0,0, 86,0,83,0,
+    84,0,83,0, 81,0,76,0, 77,0,81,0, 84,0,89,0, 88,0,0,86, 83,0,79,0, 80,0,0,0, 83,0,0,0] }),
+};
+// which song each level plays (same order as LEVELS)
+const WORLD_SONGS = ['main', 'crystal', 'station', 'lava', 'ice', 'mothership', 'coins', 'bubble', 'junkyard', 'carnival'];
 
 // ---------- Input ----------
 const keys = { left: false, right: false, jump: false };
@@ -393,7 +717,10 @@ addEventListener('keydown', e => {
     if (k === 'ArrowLeft' || k === 'a' || k === 'A') cycleLook(-1);
     if (k === 'ArrowRight' || k === 'd' || k === 'D' || k === 'l' || k === 'L') cycleLook(1);
     if (k === 'g' || k === 'G') toggleGold();          // ✨ Gold Robo on/off
+    if (k === 'n' || k === 'N') newGameTap();          // 🆕 NEW GAME
+    if ((k === 'p' || k === 'P') && newOpen()) startNew();   // 🚀 the new places
   }
+  if (state === 'win' && winKind === 'main' && !e.repeat && (k === 'l' || k === 'L')) { totalCoins = 0; levelIndex = 0; loadLevel(0); }   // 🔁 Level 1 again
   if (k === 'm' || k === 'M') musicOn = !musicOn;
   if ((k === 'r' || k === 'R') && state === 'play') loadLevel(levelIndex);
 });
@@ -404,11 +731,17 @@ addEventListener('keyup', e => {
   if (k === ' ' || k === 'ArrowUp' || k === 'w' || k === 'W') keys.jump = false;
 });
 C.addEventListener('mousedown', e => {                 // tap the look picker arrows (touches become mouse events)
-  if (state !== 'title') return;
   const r = C.getBoundingClientRect();
   const mx = (e.clientX - r.left) * W / r.width, my = (e.clientY - r.top) * H / r.height;
+  const nb = NEWW_BTN, onNB = mx >= nb.x && mx <= nb.x + nb.w && my >= nb.y && my <= nb.y + nb.h;
+  const lb = L1_BTN;
+  if (state === 'win' && winKind === 'main' && mx >= lb.x && mx <= lb.x + lb.w && my >= lb.y && my <= lb.y + lb.h) { totalCoins = 0; levelIndex = 0; loadLevel(0); return; }   // 🔁 Level 1 again
+  if (state !== 'title') return;
+  if (onNB && askNewT === 0 && newOpen()) { startNew(); return; }   // 🚀 the new places
   for (const b of LOOK_BTNS) if (mx >= b.x - 8 && mx <= b.x + b.w + 8 && my >= b.y - 8 && my <= b.y + b.h + 8) cycleLook(b.d);
-  const g = GOLD_BTN;
+  const g = GOLD_BTN, n = NEW_BTN;
+  if (mx >= n.x && mx <= n.x + n.w && my >= n.y && my <= n.y + n.h) { newGameTap(); return; }
+  if (askNewT > 0) { askNewT = 0; return; }           // tapped somewhere else: never mind
   if (mx >= g.x && mx <= g.x + g.w && my >= g.y && my <= g.y + g.h) toggleGold();
 });
 
@@ -417,9 +750,10 @@ let state = 'title', levelIndex = 0, totalCoins = 0, levelCoins = 0;
 let map, rows, cols, coins, enemies, springs, spikes, flag, checkpoint, player, respawn;
 let camX = 0, particles = [], timer = 0, frame = 0, helpTimer = 0;
 const ARENA = 24;
+let pops = [], movers = [], lvT = 0;   // 🫧 bounce bubbles + 🌈 sliding platforms (the new places)
 let arenaStart = 0, bossState = 'none', boss = null, shots = [], bossBanner = 0, bannerText = '', shake = 0;
 
-const isSolidCh = ch => ch === '#' || ch === '=' || ch === 'W';
+const isSolidCh = ch => ch === '#' || ch === '=' || ch === 'W' || ch === '>' || ch === '<';   // > < = moving belts
 function tileSolid(tx, ty) {
   if (tx < 0 || tx >= cols) return true;
   if (ty < 0 || ty >= rows) return false;
@@ -433,6 +767,7 @@ function groundRow(x, y) {
 }
 
 function loadLevel(i) {
+  RS.begin(i);                                         // 🎬 a new run starts recording here
   const L = LEVELS[i];
   rows = L.map.length;
   cols = Math.max(...L.map.map(r => r.length)) + 2;
@@ -444,7 +779,7 @@ function loadLevel(i) {
   map = map.map(r => r.concat(Array(ARENA).fill(' ')));
   for (let x = groundEnd; x < cols; x++) map[rows - 2][x] = map[rows - 1][x] = '#';
   bossState = 'none'; boss = null; shots = []; bossBanner = 0; shake = 0;
-  coins = []; enemies = []; springs = []; spikes = []; particles = []; portal = null; gKey = null;
+  coins = []; enemies = []; springs = []; spikes = []; particles = []; portal = null; gKey = null; pops = []; movers = []; lvT = 0;
   let start = { x: 3, y: 10 }, c = null;
   for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
     const ch = map[y][x];
@@ -455,9 +790,12 @@ function loadLevel(i) {
     else if (ch === 'P') start = { x, y };
     else if (ch === 'C') c = { x, y };
     else if (ch === 'K') { if (!hasKey()) gKey = { x: x * T + T / 2, y: y * T + T / 2 }; }
+    else if (ch === '*') pops.push({ x: x * T + T / 2, y: y * T + T / 2, gone: 0, sq: 0 });
+    else if (ch === '~') { const m = movers.find(m => m.ty === y && m.tx + m.n === x); if (m) m.n++; else movers.push({ ty: y, tx: x, n: 1 }); }
     else if (ch === 'S') portal = { x: x * T - 10, y: y * T - 20, w: 60, h: 70 };
     if (!isSolidCh(ch)) map[y][x] = ' ';
   }
+  movers = movers.map((m, k) => ({ x0: m.tx * T, x: m.tx * T, y: m.ty * T, w: m.n * T, h: 16, dx: 0, ph: k * 2.1 }));
   springs = springs.map(s => { const g = groundRow(s.x, s.y); return { x: s.x * T + 5, y: g * T - 20, w: 30, h: 20, squish: 0 }; });
   spikes = spikes.map(s => { const g = groundRow(s.x, s.y); return { x: s.x * T, y: (g - 1) * T }; });
   const pg = groundRow(start.x, start.y);
@@ -470,7 +808,7 @@ function loadLevel(i) {
   levelCoins = 0;
   camX = 0;
   state = 'play';
-  helpTimer = levelIndex === 0 ? 400 : 0;
+  helpTimer = levelIndex === 0 || L.tip ? 400 : 0;
 }
 
 // ---------- Physics ----------
@@ -518,7 +856,7 @@ function startBoss() {
   bossBanner = 150; bannerText = 'BOSS: ' + B.name + '!';
   for (let y = 0; y < rows - 2; y++) map[y][arenaStart] = 'W';   // laser wall closes behind you
   respawn = { x: (arenaStart + 2) * T, y: (rows - 2) * T - player.h };
-  const [w, h] = { blob: [90, 80], crab: [110, 64], ufo: [130, 56] }[B.type];
+  const [w, h] = { blob: [90, 80], crab: [110, 64], ufo: [130, 56], carousel: [104, 76] }[B.type];
   boss = { type: B.type, name: B.name, hp: B.hp, maxHp: B.hp, look: B.look || '', w, h, x: (arenaStart + 17) * T,
            y: B.type === 'ufo' ? -80 : -120, vx: 0, vy: 0, dir: -1, hurt: 0, t: 0, pause: 0,
            mode: 'up', modeT: 0, dying: 0 };
@@ -578,7 +916,8 @@ function updateBoss() {
       b.y -= 3;
       if (b.y <= 100) { b.mode = 'fly'; b.modeT = 0; }
     }
-  } else {
+  } else if (b.type === 'carousel') updateCarousel(b, angry);
+  else {
     const speed = (b.type === 'blob' ? 1.6 : 2.2) + angry * 0.4;
     b.vy = Math.min(b.vy + GRAV, MAXFALL);
     if (b.pause > 0) {
@@ -599,9 +938,45 @@ function updateBoss() {
       sfx.bossHit();
       burst(p.x + p.w / 2, b.y, ['#ffea00', '#fff', '#7df9ff'], 16, 5);
       if (b.type === 'ufo') { b.mode = 'up'; b.modeT = 0; }
+      if (b.type === 'carousel' && b.mode === 'dash') { b.mode = 'dizzy'; b.modeT = 0; }
       if (b.hp <= 0) { b.dying = 1; shots = []; sfx.bossDie(); }
     } else hurt();
   }
+}
+
+// 🎠 Captain Carousel (Comet Carnival boss). Every attack has a tell first:
+//   roll → WIND-UP (stops, wiggles, spins fast, flashes red, big ❗ for 1 second) → DASH across → bonks the wall → DIZZY ★ (bop time!)
+//   roll → JUGGLE (shows the balls over its head for 2/3 of a second) → tosses 2 (later 3) bouncy balls → roll
+function updateCarousel(b, angry) {
+  const p = player, cx = b.x + b.w / 2;
+  b.vy = Math.min(b.vy + GRAV, MAXFALL); b.modeT++;
+  if (b.mode === 'up') { b.mode = 'roll'; b.modeT = 0; b.next = 'wind'; }
+  if (b.mode === 'roll') {
+    b.vx = b.dir * (1.4 + angry * 0.3);
+    if (b.modeT > 110 && b.onGround) { b.mode = b.next; b.next = b.next === 'wind' ? 'juggle' : 'wind'; b.modeT = 0; }
+  } else if (b.mode === 'wind') {
+    b.vx = 0; b.dir = Math.sign(p.x + p.w / 2 - cx) || -1;
+    if (b.modeT % 15 === 1) note(300 + b.modeT * 6, 0, 0.12, 'triangle', 0.08);
+    if (b.modeT > 60) { b.mode = 'dash'; b.modeT = 0; }
+  } else if (b.mode === 'dash') {
+    b.vx = b.dir * (5.5 + angry * 0.5);
+    if (b.modeT > 240) { b.mode = 'dizzy'; b.modeT = 0; }
+  } else if (b.mode === 'dizzy') {
+    b.vx = 0; if (b.modeT > 100) { b.mode = 'roll'; b.modeT = 0; }
+  } else if (b.mode === 'juggle') {
+    b.vx = 0;
+    if (b.modeT === 40) {
+      const d = Math.sign(p.x + p.w / 2 - cx) || -1, n = angry >= 2 ? 3 : 2;
+      for (let i = 0; i < n; i++) shots.push({ x: cx, y: b.y - 10, vx: d * (1.5 + i * 1.3), vy: -7, r: 10, bomb: true, ball: i });
+      sfx.hover();
+    }
+    if (b.modeT > 70) { b.mode = 'roll'; b.modeT = 0; }
+  }
+  if (moveX(b)) {
+    if (b.mode === 'dash') { b.mode = 'dizzy'; b.modeT = 0; shake = 10; sfx.land(); }
+    b.dir = -b.dir;
+  }
+  moveY(b);
 }
 
 function updateShots() {
@@ -641,6 +1016,7 @@ function updatePlay() {
   }
   if (p.jumping && !keys.jump && p.vy < -5) p.vy = -5;
   if (p.vy >= 0) p.jumping = false;
+  const LV = LEVELS[levelIndex];
   p.vy = Math.min(p.vy + GRAV, MAXFALL);
 
   // Hold jump while falling to hover with jet boots!
@@ -652,8 +1028,21 @@ function updatePlay() {
     if (frame % 4 === 0) sfx.hover();
   }
 
-  const wasInAir = !p.onGround;
+  // 🌈 sliding platforms move first and carry Robo along
+  lvT++;
+  for (const m of movers) { const nx = m.x0 + 80 * Math.sin(lvT * Math.PI * 2 / 220 + m.ph); m.dx = nx - m.x; m.x = nx; }
+  if (p.onMover) { p.x += p.onMover.dx; if (overlapsSolid(p)) p.x -= p.onMover.dx; }
+  const wasInAir = !p.onGround, oldBottom = p.y + p.h;
   moveX(p); moveY(p);
+  p.onMover = null;
+  for (const m of movers)                              // land on top of a sliding platform (you can jump up through it)
+    if (p.vy >= 0 && p.x + p.w > m.x + 2 && p.x < m.x + m.w - 2 && oldBottom <= m.y + 1 && p.y + p.h >= m.y) {
+      p.y = m.y - p.h; p.vy = 0; p.onGround = true; p.onMover = m;
+    }
+  if (p.onGround && !p.onMover) {                      // ➡️ moving belts push you along
+    const ch = (map[Math.floor((p.y + p.h + 1) / T)] || [])[Math.floor((p.x + p.w / 2) / T)];
+    if (ch === '>' || ch === '<') { const d = ch === '>' ? 1.8 : -1.8; p.x += d; if (overlapsSolid(p)) p.x -= d; }
+  }
   if (p.onGround && wasInAir) p.squash = 1.3;
   if (p.onGround) p.hover = look === 'boo' ? 220 : 70;   // Boo floats three times longer!
   p.squash += (1 - p.squash) * 0.2;
@@ -683,6 +1072,18 @@ function updatePlay() {
     if (p.vy > 0 && overlap(p, s) && p.y + p.h - p.vy <= s.y + 10) {
       p.y = s.y - p.h; p.vy = -SPRING; p.jumping = false; s.squish = 10;
       sfx.spring();
+    }
+  }
+
+  // 🫧 Bounce bubbles / balloons: land on top to boing up high (bubbles + balloons pop, then grow back)
+  for (const b of pops) {
+    if (b.sq > 0) b.sq--;
+    if (b.gone > 0) { b.gone--; continue; }
+    if (p.vy > 0 && overlap(p, { x: b.x - 20, y: b.y - 22, w: 40, h: 34 }) && p.y + p.h - p.vy <= b.y - 4) {
+      p.y = b.y - 22 - p.h; p.vy = -15; p.jumping = false; b.sq = 14;
+      b.gone = 150;
+      sfx.pop();
+      burst(b.x, b.y, LV.pop === 'balloon' ? ['#ff5252', '#ffd740', '#fff'] : ['#e0f7fa', '#ffffff', '#ea80fc'], 10, 3);
     }
   }
 
@@ -738,6 +1139,7 @@ function update() {
   if (stickerNew > 0) stickerNew--;
   if (keyBanner > 0) keyBanner--;
   if (goldNope > 0) goldNope--;
+  if (askNewT > 0) askNewT--;
   for (const pt of particles) {
     pt.x += pt.vx; pt.y += pt.vy;
     pt.vy += pt.confetti ? 0.05 : 0.2;
@@ -748,8 +1150,9 @@ function update() {
   if (state === 'title' || state === 'win') {
     if (jumpPressed) {
       jumpPressed = false;
-      if (state === 'win') totalCoins = 0;
-      levelIndex = 0; loadLevel(0);
+      if (state === 'win' && winKind === 'main') startNew();                       // 🚀 on to the new places!
+      else if (state === 'win') { totalCoins = 0; state = 'title'; winKind = 'main'; }
+      else { levelIndex = 0; loadLevel(0); }
     }
     if (state === 'win' && frame % 90 === 0) confetti();
     return;
@@ -757,16 +1160,21 @@ function update() {
   if (state === 'dying') {
     timer++;
     if (timer > 50) {
-      Object.assign(player, { x: respawn.x, y: respawn.y, vx: 0, vy: 0, inv: 90 });
+      Object.assign(player, { x: respawn.x, y: respawn.y, vx: 0, vy: 0, inv: 90, onMover: null });
       shots = [];
       state = 'play';
     }
   } else if (state === 'levelDone') {
     timer++;
     if (timer > 60 && jumpPressed || timer > 240) {
-      levelIndex = levelIndex === MAIN_LEVELS ? secretBack + 1 : levelIndex + 1;
-      if (levelIndex >= MAIN_LEVELS) { state = 'win'; confetti(); trophy('roboWin'); codeSeen('gloop'); }
-      else loadLevel(levelIndex);
+      if (levelIndex >= NEW_START) {                   // 🚀 the new places, one after another
+        if (levelIndex + 1 < LEVELS.length) { levelIndex++; loadLevel(levelIndex); }
+        else { state = 'win'; winKind = 'new'; confetti(); trophy('rj1Places'); }
+      } else {
+        levelIndex = levelIndex === MAIN_LEVELS ? secretBack + 1 : levelIndex + 1;
+        if (levelIndex >= MAIN_LEVELS) { state = 'win'; winKind = 'main'; confetti(); trophy('roboWin'); newOpenC = true; codeSeen('gloop'); }
+        else loadLevel(levelIndex);
+      }
     }
     jumpPressed = false;
   } else if (state === 'play') {
@@ -789,6 +1197,7 @@ function roundRect(x, y, w, h, r, fill) {
 }
 
 function drawBackground(L) {
+  if (MID) return midBackground(L);
   const g = ctx.createLinearGradient(0, 0, 0, H);
   g.addColorStop(0, L.sky[0]); g.addColorStop(1, L.sky[1]);
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
@@ -825,6 +1234,7 @@ function drawBackground(L) {
   ctx.fillStyle = '#b0bec5';
   ctx.beginPath(); ctx.arc(214 - camX * 0.07, 76, 5, 0, 7); ctx.arc(226 - camX * 0.07, 88, 4, 0, 7); ctx.fill();
 
+  if (L.deco) drawDeco(L);
   // alien mountains
   for (const [color, speed, height, size] of [[L.hill, 0.3, 340, 90], [L.hill2, 0.5, 400, 60]]) {
     ctx.fillStyle = color;
@@ -835,6 +1245,44 @@ function drawBackground(L) {
     }
     ctx.lineTo(W, H); ctx.fill();
   }
+}
+
+// 🖼️ far-away scenery for the new places (only pictures, no Math.random)
+function drawDeco(L) {
+  const dim = MID ? 0.45 : 0.8, sx = k => ((k - camX * 0.12) % 1400 + 1400) % 1400 - 200;
+  ctx.save(); ctx.globalAlpha = dim;
+  if (L.deco === 'bubbles') {                          // 🫧 big bubbles drifting up
+    for (let i = 0; i < 9; i++) {
+      const bx = sx(i * 160 + 40), by = 330 - ((frame * (0.3 + (i % 3) * 0.15) + i * 70) % 380), r = 10 + (i * 7) % 22;
+      ctx.strokeStyle = `hsl(${(i * 40 + frame) % 360},80%,80%)`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(bx, by, r, 0, 7); ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,.5)'; ctx.beginPath(); ctx.arc(bx - r * 0.4, by - r * 0.4, r * 0.2, 0, 7); ctx.fill();
+    }
+  } else if (L.deco === 'junk') {                      // 🔧 old rockets + a giant gear in the junk piles
+    for (let i = 0; i < 4; i++) {
+      const rx = sx(i * 350 + 100), ry = 250 + (i % 2) * 30, tilt = (i % 2 ? 0.5 : -0.4);
+      ctx.save(); ctx.translate(rx, ry); ctx.rotate(tilt);
+      ctx.fillStyle = '#8d6e63'; ctx.beginPath(); ctx.roundRect(-14, -50, 28, 90, 12); ctx.fill();
+      ctx.fillStyle = '#ff7043'; ctx.beginPath(); ctx.moveTo(-14, -40); ctx.lineTo(0, -70); ctx.lineTo(14, -40); ctx.fill();
+      ctx.fillStyle = '#4fc3f7'; ctx.beginPath(); ctx.arc(0, -20, 7, 0, 7); ctx.fill(); ctx.restore();
+    }
+    const gx = sx(620), gy = 230; ctx.save(); ctx.translate(gx, gy); ctx.rotate(frame * 0.005); ctx.fillStyle = '#6d5a48';
+    for (let k = 0; k < 8; k++) { ctx.rotate(Math.PI / 4); ctx.fillRect(-9, -62, 18, 20); }
+    ctx.beginPath(); ctx.arc(0, 0, 46, 0, 7); ctx.fill(); ctx.fillStyle = L.sky[1]; ctx.beginPath(); ctx.arc(0, 0, 16, 0, 7); ctx.fill(); ctx.restore();
+  } else if (L.deco === 'carnival') {                  // 🎡 a spinning space wheel + a striped tent + light strings
+    const wx = sx(300), wy = 200;
+    ctx.strokeStyle = '#ffe082'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(wx, wy, 95, 0, 7); ctx.stroke();
+    ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(wx - 50, wy + 170); ctx.lineTo(wx, wy); ctx.lineTo(wx + 50, wy + 170); ctx.stroke();
+    for (let k = 0; k < 8; k++) {
+      const a = frame * 0.006 + k * Math.PI / 4, px = wx + Math.cos(a) * 95, py = wy + Math.sin(a) * 95;
+      ctx.beginPath(); ctx.moveTo(wx, wy); ctx.lineTo(px, py); ctx.stroke();
+      ctx.fillStyle = ['#ff5252', '#ffd740', '#69f0ae', '#40c4ff'][k % 4]; ctx.beginPath(); ctx.roundRect(px - 10, py, 20, 16, 5); ctx.fill();
+    }
+    const tx = sx(900), ty = 210;
+    for (let k = 0; k < 6; k++) { ctx.fillStyle = k % 2 ? '#ff5252' : '#fff8e1'; ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(tx - 90 + k * 30, ty + 120); ctx.lineTo(tx - 60 + k * 30, ty + 120); ctx.fill(); }
+    ctx.fillStyle = '#69f0ae'; ctx.beginPath(); ctx.moveTo(tx, ty - 26); ctx.lineTo(tx + 20, ty - 18); ctx.lineTo(tx, ty - 10); ctx.fill(); ctx.fillRect(tx - 1, ty - 26, 2, 26);
+    for (let i = 0; i < 24; i++) { ctx.fillStyle = (i + Math.floor(frame / 15)) % 3 ? '#ffea00' : '#ff80ab'; ctx.beginPath(); ctx.arc(i * 42 - (camX * 0.2) % 42, 40 + Math.sin(i * 0.9) * 8, 3.5, 0, 7); ctx.fill(); }
+  }
+  ctx.restore();
 }
 
 function drawTiles(L) {
@@ -852,12 +1300,21 @@ function drawTiles(L) {
       ctx.fillStyle = 'rgba(255,255,255,.35)';
       ctx.fillRect(px + 6, py + 8, 3, 3); ctx.fillRect(px + 31, py + 8, 3, 3);
       ctx.fillRect(px + 6, py + 30, 3, 3); ctx.fillRect(px + 31, py + 30, 3, 3);
-      if (y === 0 || map[y - 1][x] !== '#') {
+      if (y === 0 || !'#<>'.includes(map[y - 1][x])) {
         ctx.fillStyle = '#2a2f45'; ctx.fillRect(px, py, T + 1, 8);
         ctx.globalAlpha = 0.6 + 0.4 * Math.sin(frame * 0.05 + x * 0.5);
         ctx.fillStyle = L.grass; ctx.fillRect(px, py + 2, T + 1, 4);
         ctx.globalAlpha = 1;
       }
+    } else if (ch === '>' || ch === '<') {               // ➡️ moving belt: rollers + arrows sliding the way it pushes
+      const d = ch === '>' ? 1 : -1;
+      ctx.fillStyle = L.dirt; ctx.fillRect(px, py, T + 1, T + 1);
+      roundRect(px, py, T + 1, 14, 6, '#37474f');
+      ctx.fillStyle = '#90a4ae';
+      for (let k = 0; k < 3; k++) { ctx.beginPath(); ctx.arc(px + 7 + k * 13, py + 7, 4, 0, 7); ctx.fill(); }
+      ctx.strokeStyle = L.grass; ctx.lineWidth = 3;
+      const ax = px + ((frame * 1.8 * d) % 20 + 20) % 20;
+      for (const o of [0, 20]) { const xx = ax + o; if (xx > px + 36) continue; ctx.beginPath(); ctx.moveTo(xx - d * 4, py + 18); ctx.lineTo(xx + d * 3, py + 24); ctx.lineTo(xx - d * 4, py + 30); ctx.stroke(); }
     } else if (ch === '=') {
       roundRect(px + 1, py + 1, T - 2, T - 2, 6, '#1e2a4a');
       ctx.strokeStyle = L.grass; ctx.lineWidth = 2;
@@ -868,8 +1325,33 @@ function drawTiles(L) {
   }
 }
 
+function drawMover(m, L) {                             // 🌈 a sliding platform with little rocket puffs under it
+  roundRect(m.x, m.y, m.w, m.h, 8, '#ff7043');
+  for (let k = 0; k < m.w / T; k++) roundRect(m.x + k * T + 4, m.y + 3, T - 8, 5, 3, k % 2 ? '#fff59d' : L.grass);
+  ctx.fillStyle = `rgba(125,249,255,${0.5 + 0.3 * Math.sin(frame * 0.4)})`;
+  for (const fx of [m.x + 14, m.x + m.w - 14]) { ctx.beginPath(); ctx.moveTo(fx - 6, m.y + m.h); ctx.lineTo(fx, m.y + m.h + 10 + (frame % 6)); ctx.lineTo(fx + 6, m.y + m.h); ctx.fill(); }
+}
+function drawPop(b, kind) {                            // 🫧 bubble (Bubble Moon) or 🎈 balloon (Comet Carnival)
+  if (b.gone > 0) {                                    // growing back
+    if (b.gone > 40) return;
+    ctx.globalAlpha = 0.35; ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(b.x, b.y, 18 * (1 - b.gone / 40), 0, 7); ctx.stroke(); ctx.globalAlpha = 1; return;
+  }
+  const y = b.y + Math.sin(frame * 0.05 + b.x) * 3, sq = b.sq > 0 ? Math.sin(b.sq) * 4 : 0;
+  if (kind === 'balloon') {
+    const col = ['#ff5252', '#ffd740', '#69f0ae', '#40c4ff'][Math.floor(b.x / T) % 4];
+    ctx.strokeStyle = '#eee'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(b.x, y + 20); ctx.quadraticCurveTo(b.x + 6, y + 30, b.x, y + 40); ctx.stroke();
+    ctx.fillStyle = MID ? midMix(col, '#3949ab', 0.35) : col; ctx.beginPath(); ctx.ellipse(b.x, y, 17 + sq, 20 - sq, 0, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(b.x - 4, y + 22); ctx.lineTo(b.x + 4, y + 22); ctx.lineTo(b.x, y + 17); ctx.fill();
+  } else {
+    ctx.fillStyle = MID ? 'rgba(179,229,252,.25)' : 'rgba(128,222,234,.3)'; ctx.beginPath(); ctx.ellipse(b.x, y, 19 + sq, 19 - sq, 0, 0, 7); ctx.fill();
+    ctx.strokeStyle = `hsl(${(frame * 2 + b.x) % 360},90%,80%)`; ctx.lineWidth = 2.5; ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(255,255,255,.75)'; ctx.beginPath(); ctx.ellipse(b.x - 7, y - 8, 5, 3, -0.6, 0, 7); ctx.fill();
+}
 function drawCoin(x, y, t) {
   const w = Math.abs(Math.cos(t)) * 12 + 2;
+  if (MID) midGlow(x, y, 30 + Math.sin(frame * 0.07 + x * 0.01) * 5, 'rgba(255,236,140,.55)');   // 🌙 soft glowing coins
   ctx.fillStyle = 'rgba(255,215,64,.25)';
   ctx.beginPath(); ctx.arc(x, y, 20, 0, 7); ctx.fill();
   ctx.fillStyle = '#ffb300';
@@ -883,6 +1365,7 @@ function drawEnemy(e) {
   const h = e.h * squash, y = e.y + e.h - h;
   roundRect(e.x, y, e.w, h, [14, 14, 6, 6], '#64dd17');
   if (e.dead) return;
+  if (MID) return midEnemy(e, y, h);                  // 🌙 pajama alien
   const d = e.vx > 0 ? 3 : -3;
   ctx.strokeStyle = '#33691e'; ctx.lineWidth = 2;     // wiggly antenna
   const ax = e.x + 14 + Math.sin(frame * 0.15 + e.x) * 4;
@@ -900,9 +1383,11 @@ function drawEnemy(e) {
 }
 
 function drawPlayer(p) {
+  if (MID) midIdleCalc(p);
   if (state === 'dying' || state === 'levelDone') return;
   if (p.inv > 0 && Math.floor(frame / 4) % 2) return;
   drawLook(p, look);
+  if (MID && midIdle > 180) midZ(p.x + p.w + 2, p.y - 6, 15, 0);   // 🌙 Zzz...
 }
 
 function drawLook(p, id, gold = isGold()) {
@@ -922,10 +1407,11 @@ function drawLook(p, id, gold = isGold()) {
       gold, hat: !!hat, fly: !!p.hovering || (p.onGround === false && Math.abs(p.vy || 0) > 0.5),
       idle: p.onGround !== false && Math.abs(p.vx || 0) < 0.5, walk: p.onGround !== false && Math.abs(p.vx || 0) >= 0.5 });
     if (hat) drawHat(hat, x + w / 2, top + 1, w + 4, p.face || 1);
+    else if (MID) midCap(x + w / 2, top + 2, w * 0.8, p.face || 1, gc('#3949ab', '#ffa000'), { vy: p.vy });
     if (gold) goldSparkles(x - 6, y - 6, w + 12, h + 8);
     goldDraw = false; return;
   }
-  if (id === 'pinch') { drawPinch(p, x, y, w, h); if (gold) goldSparkles(x - 6, y - 6, w + 12, h + 8); goldDraw = false; return; }
+  if (id === 'pinch') { drawPinch(p, x, y, w, h); if (MID) midCap(x + w / 2, y, w * 0.78, p.face || 1, gc('#3949ab', '#ffa000'), { vy: p.vy }); if (gold) goldSparkles(x - 6, y - 6, w + 12, h + 8); goldDraw = false; return; }
   if (id === 'boo') {                                  // 👻 Boo the Ghost: see-through, wavy tail, floats extra long
     const t = frame * 0.15, f = p.face || 1;
     ctx.save(); ctx.globalAlpha = 0.85;
@@ -937,6 +1423,7 @@ function drawLook(p, id, gold = isGold()) {
     ctx.beginPath(); ctx.ellipse(x + w / 2 + f * 2, y + 24, 4, 3, 0, 0, 7); ctx.fill();
     ctx.restore();
     if (monsterHat) drawHat(monsterHat, x + w / 2, y + 1, w + 4, f);
+    else if (MID) midCap(x + w / 2, y + 3, w * 0.8, f, gold ? '#ffa000' : '#7986cb', { vy: p.vy });
     if (gold) goldSparkles(x - 6, y - 6, w + 12, h + 8); goldDraw = false; return;
   }
   if (p.hovering) {                                    // jet boot flames
@@ -946,9 +1433,10 @@ function drawLook(p, id, gold = isGold()) {
       ctx.beginPath(); ctx.moveTo(fx - 4, y + h); ctx.lineTo(fx, y + h + f); ctx.lineTo(fx + 4, y + h); ctx.fill();
     }
   }
-  ctx.fillStyle = gc('#3d5afe', '#ff8f00');            // legs
+  ctx.fillStyle = MID ? gc('#42a5f5', '#ffb300') : gc('#3d5afe', '#ff8f00');   // legs (🌙 PJ pants)
   ctx.fillRect(x + 4, y + h - 7, 8, 7); ctx.fillRect(x + w - 12, y + h - 7, 8, 7);
   roundRect(x + 2, y + h * 0.5, w - 4, h * 0.4, 6, gc('#f5f7ff', '#ffb300'));   // body
+  if (MID) midPJ(x, y, w, h);                          // 🌙 striped pajamas
   ctx.fillStyle = gc('#2979ff', '#fff');               // chest light
   ctx.beginPath(); ctx.arc(x + w / 2, y + h * 0.7, 3, 0, 7); ctx.fill();
   roundRect(x - 5, y + h * 0.3 - 3, 6, 9, 3, gc('#2979ff', '#ff8f00')); // ear pods
@@ -961,10 +1449,11 @@ function drawLook(p, id, gold = isGold()) {
   }
   roundRect(x + 2, y + 4, w - 4, h * 0.55 - 9, 9, '#111827');  // dark visor
   const ex = x + w / 2 + p.face * 3, ey = y + h * 0.27;  // glowing eyes
-  const blink = frame % 180 < 6 ? 1 : 5;
+  const blink = frame % 180 < 6 ? 1 : MID && midIdle > 90 ? 1.8 : 5;   // 🌙 sleepy eyes when he stands still
   ctx.fillStyle = '#40c4ff';
   ctx.beginPath(); ctx.ellipse(ex - 6, ey, 3.5, blink, 0, 0, 7); ctx.ellipse(ex + 6, ey, 3.5, blink, 0, 0, 7); ctx.fill();
   if (id !== 'normal') drawHat(id, x + w / 2, y + 1, w + 4, p.face);
+  else if (MID) midCap(x + w / 2, y + 2, (w + 4) * 0.82, p.face || 1, gc('#3949ab', '#ffa000'), { vy: p.vy });   // 🌙 nightcap
   if (gold) goldSparkles(x - 6, y - 6, w + 12, h + 8);
   goldDraw = false;
 }
@@ -1198,7 +1687,8 @@ function drawRocket(f) {
   ctx.beginPath(); ctx.moveTo(x - 19, y - 88); ctx.quadraticCurveTo(x, y - 140, x + 19, y - 88); ctx.fill();
   ctx.fillStyle = '#546e7a';
   ctx.beginPath(); ctx.arc(x, y - 62, 12, 0, 7); ctx.fill();
-  ctx.fillStyle = '#40c4ff';                           // window
+  if (MID) midGlow(x, y - 62, 30, 'rgba(255,224,130,.6)');   // 🌙 cozy glowing window
+  ctx.fillStyle = MID ? '#ffe082' : '#40c4ff';         // window
   ctx.beginPath(); ctx.arc(x, y - 62, 8, 0, 7); ctx.fill();
   if (state === 'levelDone') {                         // our robot inside the window
     ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x, y - 62, 7, 0, 7); ctx.fill();
@@ -1246,12 +1736,12 @@ function drawBoss(b) {
   if (b.dying) ctx.translate((Math.random() - .5) * 8, (Math.random() - .5) * 8);
   const look = Math.sign(player.x - b.x - b.w / 2) * 4;
   const cx = b.x + b.w / 2;
-  if (false) {
+  if (b.type === 'carousel') { drawCarousel(b, cx, look);
   } else if (b.type === 'blob') {
     // every gloop has its own colors + a special trick (real colors, so it works on the iPad too)
     const P = { glitch: ['#00e676', '#00a152', '#ff00ff', '#004d26'], mirror: ['#b3e5fc', '#4fc3f7', '#e1f5fe', '#01579b'],
                 byte: ['#ffb300', '#ff6f00', '#76ff03', '#5d4037'], magma: ['#ff6d00', '#dd2c00', '#ffd740', '#3e2723'],
-                golden: ['#ffd740', '#ffa000', '#fff8e1', '#6d4c41'] }[b.look] || ['#7c4dff', '#651fff', '#ffd740', '#311b92'];
+                golden: ['#ffd740', '#ffa000', '#fff8e1', '#6d4c41'], bubble: ['#80deea', '#26c6da', '#fff59d', '#006064'] }[b.look] || ['#7c4dff', '#651fff', '#ffd740', '#311b92'];
     const [body, dark, crownC, mouthC] = P;
     const wob = Math.sin(frame * 0.15) * 4;
     if (b.look === 'glitch')                           // pink + cyan glitch copies jitter behind it
@@ -1268,6 +1758,7 @@ function drawBoss(b) {
         ctx.fillStyle = (xx / px + yy / px) % 2 ? body : dark; ctx.fillRect(b.x - wob / 2 + xx, b.y + wob + yy, px, px);
       }
     } else roundRect(b.x - wob / 2, b.y + wob, b.w + wob, b.h - wob, [45, 45, 14, 14], body);
+    if (MID) midOnesie(b, wob);                        // 🌙 polka-dot / star / moon onesie
     ctx.fillStyle = 'rgba(255,255,255,.35)';
     ctx.beginPath(); ctx.ellipse(b.x + 25, b.y + 22 + wob, 12, 7, -0.5, 0, 7); ctx.fill();
     if (b.look === 'mirror') {                         // shiny mirror stripes
@@ -1289,7 +1780,8 @@ function drawBoss(b) {
     }
     if (b.look === 'byte') { ctx.fillStyle = '#3e2723'; ctx.font = 'bold 14px monospace'; ctx.textAlign = 'center'; ctx.fillText(frame % 40 < 20 ? '0101' : '1010', cx, b.y + 74 + wob); }
     ctx.fillStyle = crownC;                            // crown
-    if (b.look === 'glitch' || b.look === 'byte') {   // a blocky pixel crown
+    if (MID) {                                         // 🌙 crown off for bedtime (the nightcap goes on later)
+    } else if (b.look === 'glitch' || b.look === 'byte') {   // a blocky pixel crown
       for (let i = 0; i < 5; i++) ctx.fillRect(cx - 25 + i * 10, b.y + wob - (i % 2 ? 6 : 18), 9, i % 2 ? 12 : 24);
     } else {
       ctx.beginPath(); ctx.moveTo(cx - 25, b.y + 6 + wob);
@@ -1318,9 +1810,10 @@ function drawBoss(b) {
       for (let i = 0; i <= 5; i++) ctx.lineTo(cx - 20 + i * 8, b.y + 58 + wob + (i % 2 ? -5 : 5));
       ctx.stroke();
     } else { ctx.beginPath(); ctx.ellipse(cx, b.y + 58 + wob, 18, 8, 0, 0, 7); ctx.fill(); }
+    if (MID) midBlob(b, wob, cx, look, dark);
   } else if (b.type === 'crab') {
     const P = { flip: ['#76ff03', '#33691e', '#c6ff00', '#2979ff'], static: ['#aa00ff', '#4a148c', '#ea80fc', '#ffea00'],
-                byte: ['#1de9b6', '#00695c', '#64ffda', '#ff4081'], frosty: ['#4fc3f7', '#01579b', '#b3e5fc', '#ff4081'] }[b.look] || ['#ff1744', '#b71c1c', '#ff5252', '#ffd740'];
+                byte: ['#1de9b6', '#00695c', '#64ffda', '#ff4081'], frosty: ['#4fc3f7', '#01579b', '#b3e5fc', '#ff4081'], junk: ['#ff9800', '#5d4037', '#bdbdbd', '#607d8b'] }[b.look] || ['#ff1744', '#b71c1c', '#ff5252', '#ffd740'];
     const [shell, leg, claw, hat] = P, blocky = b.look === 'byte';
     ctx.strokeStyle = leg; ctx.lineWidth = 5;         // legs
     for (let i = 0; i < 3; i++) for (const s of [-1, 1]) {
@@ -1344,6 +1837,7 @@ function drawBoss(b) {
     ctx.fillStyle = shell;
     if (blocky) ctx.fillRect(cx - b.w / 2 + 12, b.y + 14, b.w - 24, 46);
     else { ctx.beginPath(); ctx.ellipse(cx, b.y + 36, b.w / 2 - 12, 24, 0, 0, 7); ctx.fill(); }
+    if (MID) midShellPJ(b, cx);                        // 🌙 pajama shell
     if (b.look === 'static') {                         // lightning bolt on the shell
       ctx.fillStyle = '#ffea00'; ctx.beginPath();
       ctx.moveTo(cx + 4, b.y + 18); ctx.lineTo(cx - 12, b.y + 38); ctx.lineTo(cx - 1, b.y + 38); ctx.lineTo(cx - 6, b.y + 56); ctx.lineTo(cx + 12, b.y + 32); ctx.lineTo(cx + 1, b.y + 32); ctx.fill();
@@ -1366,7 +1860,8 @@ function drawBoss(b) {
       if (blocky) ctx.fillRect(ex - 3 + look / 2, b.y - 3, 7, 7); else { ctx.beginPath(); ctx.arc(ex + look / 2, b.y + 1, 4, 0, 7); ctx.fill(); }
     }
     ctx.fillStyle = hat;
-    if (b.look === 'flip') {                           // a propeller beanie that spins
+    if (MID) midCrab(b, cx, look);                     // 🌙 nightcap, slippers + teddy
+    else if (b.look === 'flip') {                           // a propeller beanie that spins
       ctx.beginPath(); ctx.arc(cx, b.y - 12, 14, Math.PI, 0); ctx.fill();
       ctx.fillStyle = '#ffea00'; ctx.fillRect(cx - 2, b.y - 32, 4, 8);
       const sp = Math.cos(frame * 0.4) * 16; ctx.fillStyle = '#ff4081'; ctx.fillRect(cx - Math.abs(sp), b.y - 34, Math.abs(sp) * 2, 4);
@@ -1407,10 +1902,12 @@ function drawBoss(b) {
       ctx.beginPath(); ctx.ellipse(cx - 5 + look / 2, b.y + 16, 3, 5, 0, 0, 7); ctx.ellipse(cx + 5 + look / 2, b.y + 16, 3, 5, 0, 0, 7); ctx.fill();
       if (b.look === 'warp') { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(cx + 9, b.y + 6, 4, 0, 7); ctx.fill(); }   // antenna ball
     }
+    if (MID) midPilot(b, cx, look, pilot);             // 🌙 sleepy pilot
     ctx.fillStyle = hull;                              // saucer
     ctx.beginPath(); ctx.ellipse(cx, b.y + 34, b.w / 2, 18, 0, 0, 7); ctx.fill();
     ctx.fillStyle = belly;
     ctx.beginPath(); ctx.ellipse(cx, b.y + 40, b.w / 2 - 10, 9, 0, 0, Math.PI); ctx.fill();
+    if (MID) midHull(b, cx);                           // 🌙 pajama saucer / Max's fancy robe
     if (b.look === 'warp') {                           // a spinning portal swirl underneath
       ctx.strokeStyle = '#ea80fc'; ctx.lineWidth = 3; ctx.beginPath();
       for (let a = 0; a < 12; a += 0.3) ctx.lineTo(cx + Math.cos(a + frame * 0.15) * a * 1.6, b.y + 44 + Math.sin(a + frame * 0.15) * a * 0.5);
@@ -1436,8 +1933,60 @@ function drawBoss(b) {
   ctx.restore();
 }
 
+// 🎠 Captain Carousel: a merry-go-round robot with a striped tent hat. Its tells: wiggles + flashes red + ❗ before a dash,
+// holds up juggling balls before a toss, and gets dizzy stars after bonking the wall.
+function drawCarousel(b, cx, look) {
+  const md = b.mode, spin = frame * (md === 'wind' ? 0.5 : md === 'dash' ? 0.6 : 0.06), ox = md === 'wind' ? Math.sin(frame * 1.3) * 3 : 0;
+  const x = b.x + ox, y = b.y, w = b.w, h = b.h, c = cx + ox;
+  const red = md === 'wind' && frame % 12 < 6, body = red ? '#ff5252' : MID ? '#5c6bc0' : '#26c6da';
+  ctx.fillStyle = '#263238';                                         // wheels
+  for (const wx of [x + 18, x + w - 18]) { ctx.beginPath(); ctx.arc(wx, y + h - 8, 9, 0, 7); ctx.fill(); }
+  roundRect(x + 4, y + h - 22, w - 8, 12, 6, MID ? '#9fa8da' : '#ffd740');   // round base
+  ctx.fillStyle = MID ? '#c5cae9' : '#ffd740';                        // golden poles
+  for (const px of [x + 10, x + w - 16]) ctx.fillRect(px, y + 26, 6, h - 46);
+  roundRect(x + 18, y + 28, w - 36, h - 50, 10, body);               // the body / face
+  if (MID) { ctx.fillStyle = '#fff59d'; for (let k = 0; k < 4; k++) midStar(x + 28 + k * 16, y + h - 30, 3, '#fff59d'); }
+  ctx.beginPath(); ctx.moveTo(c, y - 14); ctx.lineTo(x - 6, y + 28); ctx.lineTo(x + w + 6, y + 28); ctx.closePath();   // striped tent hat
+  ctx.save(); ctx.clip();
+  for (let k = -4; k < 10; k++) { ctx.fillStyle = k % 2 ? (MID ? '#7986cb' : '#ff5252') : '#fff8e1'; const sx = x - 6 + ((k * 16 + spin * 12) % 160 + 160) % 160 - 20; ctx.fillRect(sx, y - 16, 16, 46); }
+  ctx.restore();
+  for (let k = 0; k < 7; k++) {                                       // blinking light bulbs around the hat
+    ctx.fillStyle = (Math.floor(frame / 8) + k) % 2 ? '#ffea00' : '#ff80ab';
+    ctx.beginPath(); ctx.arc(x - 2 + k * (w + 4) / 6, y + 28, 4, 0, 7); ctx.fill();
+  }
+  if (MID) midCap(c, y - 4, 34, look < 0 ? -1 : 1, '#7986cb', { pattern: 'stars', pc: '#fff59d', band: '#fff', pom: '#fff' });
+  else { ctx.fillStyle = '#fff'; ctx.fillRect(c - 1, y - 30, 2, 18); ctx.fillStyle = '#69f0ae'; ctx.beginPath(); ctx.moveTo(c + 1, y - 30); ctx.lineTo(c + 16, y - 25); ctx.lineTo(c + 1, y - 20); ctx.fill(); }
+  const ey = y + 42;
+  for (const ex of [c - 14, c + 14]) {                                // eyes
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(ex, ey, 8, 0, 7); ctx.fill();
+    if (md === 'dizzy') {                                             // swirly dizzy eyes
+      ctx.strokeStyle = '#000'; ctx.lineWidth = 2; ctx.beginPath();
+      for (let a = 0; a < 10; a += 0.5) ctx.lineTo(ex + Math.cos(a + frame * 0.3) * a * 0.6, ey + Math.sin(a + frame * 0.3) * a * 0.6);
+      ctx.stroke();
+    } else { ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(ex + look * 0.7, ey + 1, 4, 0, 7); ctx.fill(); }
+    if (MID && md === 'roll') { ctx.fillStyle = body; ctx.beginPath(); ctx.arc(ex, ey, 8.6, Math.PI + 0.4, -0.4); ctx.closePath(); ctx.fill(); }   // sleepy lids
+  }
+  if (md === 'wind') {                                                // angry eyebrows + a big ❗
+    ctx.strokeStyle = '#000'; ctx.lineWidth = 3; ctx.beginPath();
+    ctx.moveTo(c - 22, ey - 12); ctx.lineTo(c - 7, ey - 7); ctx.moveTo(c + 22, ey - 12); ctx.lineTo(c + 7, ey - 7); ctx.stroke();
+    text('❗', c, y - 40 + Math.sin(frame * 0.5) * 3, 34, '#ff1744');
+  }
+  ctx.fillStyle = '#4e342e'; ctx.beginPath();                         // mouth
+  if (md === 'dizzy' || md === 'wind') ctx.ellipse(c, ey + 15, 7, md === 'wind' ? 3 : 5, 0, 0, 7); else ctx.arc(c, ey + 11, 8, 0, Math.PI);
+  ctx.fill();
+  if (md === 'dizzy') for (let k = 0; k < 3; k++) { const a = frame * 0.12 + k * 2.1; midStar(c + Math.cos(a) * 34, y - 22 + Math.sin(a) * 8, 7, '#ffea00'); }
+  if (md === 'juggle' && b.modeT < 40) for (let k = 0; k < 3; k++) {  // juggling balls over its head = a toss is coming
+    const a = frame * 0.2 + k * 2.1;
+    ctx.fillStyle = ['#ff5252', '#ffd740', '#40c4ff'][k]; ctx.beginPath(); ctx.arc(c + Math.cos(a) * 26, y - 40 + Math.sin(a) * 14, 9, 0, 7); ctx.fill();
+  }
+}
+
 function drawShots() {
   for (const s of shots) {
+    if (s.ball !== undefined) {                        // 🎠 Captain Carousel's bouncy juggling balls
+      ctx.fillStyle = ['#ff5252', '#ffd740', '#40c4ff'][s.ball % 3]; ctx.beginPath(); ctx.arc(s.x, s.y, s.r + 2, 0, 7); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(s.x - 4, s.y - 4, 4, 0, 7); ctx.fill(); continue;
+    }
     ctx.fillStyle = s.bomb ? '#263238' : 'rgba(255,64,129,.4)';
     ctx.beginPath(); ctx.arc(s.x, s.y, s.r + (s.bomb ? 0 : 4), 0, 7); ctx.fill();
     ctx.fillStyle = s.bomb ? (frame % 10 < 5 ? '#ff1744' : '#ffea00') : '#ff80ab';
@@ -1516,6 +2065,20 @@ function drawLookPicker() {
   }
 }
 
+// 🆕 the NEW GAME button (and its "are you sure?" box)
+function drawNewBtn() {
+  const b = NEW_BTN, ask = askNewT > 0;
+  if (ask) {
+    ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(0, 0, W, H);
+    roundRect(W / 2 - 320, 160, 640, 170, 24, '#311b92');
+    text('🆕 Start over from the very beginning?', W / 2, 215, 30, '#fff59d');
+    text('Tap again / press N again to confirm', W / 2, 265, 24);
+    text('(Your trophies, stickers, keys and looks stay!)', W / 2, 305, 17, '#ddd');
+  }
+  roundRect(b.x, b.y, b.w, b.h, 16, ask && frame % 20 < 10 ? '#e53935' : '#ff7043');
+  text(ask ? '✔ TAP AGAIN!' : '🆕 NEW GAME', b.x + b.w / 2, b.y + 30, 20);
+}
+
 // ✨ the Gold on/off button (right side of the title screen)
 function drawGoldBtn() {
   const g = GOLD_BTN, open = goldOpen(), on = open && goldOn;
@@ -1529,36 +2092,384 @@ function drawGoldBtn() {
   }
 }
 
+// ==== 🌙 MIDNIGHT MODE: same rule as the Game Factory book (7pm - 6am, or the book's ☀️/🌙 choice until the next switch) ====
+// ?midnight=1 forces it on, ?midnight=0 forces it off (for testing). It only changes pictures + makes the music a gentle lullaby:
+// nothing here runs inside update() and nothing uses Math.random, so gameplay and 🎬 replays stay exactly the same.
+function midIs() {
+  const q = location.search;
+  if (/[?&]midnight=0/.test(q)) return false;
+  if (/[?&](night|midnight)=1/.test(q)) return true;
+  try { const o = JSON.parse(localStorage.getItem('gfMidnight')); if (o && (o.v === 'on' || o.v === 'off') && Date.now() < o.until) return o.v === 'on'; } catch (_) {}
+  const h = new Date().getHours(); return h >= 19 || h < 6;
+}
+const MOON_P = (() => { const p = ((Date.now() - Date.UTC(2000, 0, 6, 18, 14)) / 864e5 / 29.530588) % 1; return Math.min(0.96, Math.max(0.04, p < 0 ? p + 1 : p)); })();   // real moon phase (0 new, .5 full)
+let midIdle = 0, midIdleFrom = 0, midBye = null;
+const midIds = new WeakMap(); let midNextId = 0;
+const midId = o => { if (!midIds.has(o)) midIds.set(o, midNextId++); return midIds.get(o); };
+function midMix(a, b, t) {                             // blend two #rrggbb colors
+  if (!/^#[0-9a-f]{6}$/i.test(a) || !/^#[0-9a-f]{6}$/i.test(b)) return a;
+  const p = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)), A = p(a), B = p(b);
+  return '#' + A.map((v, i) => Math.round(v + (B[i] - v) * t).toString(16).padStart(2, '0')).join('');
+}
+const midLevels = new Map();
+function midLevel(L) {                                  // moonlit (bluer, softer) ground colors
+  if (!midLevels.has(L)) midLevels.set(L, Object.assign({}, L, L.mid || { dirt: midMix(L.dirt, '#1c2754', 0.42), grass: midMix(L.grass, '#d6ecff', 0.3) }));   // new places pick their own night colors
+  return midLevels.get(L);
+}
+function midGlow(x, y, r, col) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, col); g.addColorStop(1, col.replace(/[\d.]+\)$/, '0)'));   // fade to the same color (not to black)
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+}
+function midStar(x, y, r, col) {
+  ctx.fillStyle = col; ctx.beginPath();
+  for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, rr = i % 2 ? r * 0.45 : r; ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); }
+  ctx.fill();
+}
+function midMoonShape(x, y, r, col) {                   // a little crescent moon
+  ctx.save(); ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.clip();
+  ctx.beginPath(); ctx.rect(x - r - 1, y - r - 1, r * 2 + 2, r * 2 + 2); ctx.arc(x + r * 0.5, y - r * 0.25, r * 0.85, 0, 7);
+  ctx.fillStyle = col; ctx.fill('evenodd'); ctx.restore();
+}
+// fills the box with a pajama pattern (call it while clipped to the shape): stars, moons, dots, vstripes, hstripes
+function midPattern(kind, x, y, w, h, col, s) {
+  ctx.fillStyle = col;
+  if (kind === 'vstripes') { for (let xx = x + s * 0.5; xx < x + w; xx += s * 2.2) ctx.fillRect(xx, y, s, h); return; }
+  if (kind === 'hstripes') { for (let yy = y + s * 0.5; yy < y + h; yy += s * 2.2) ctx.fillRect(x, yy, w, s); return; }
+  const gap = s * 3.4;
+  for (let r = 0, yy = y + gap * 0.5; yy < y + h + gap; yy += gap * 0.85, r++)
+    for (let xx = x + (r % 2 ? gap * 0.5 : 0); xx < x + w + gap; xx += gap) {
+      if (kind === 'stars') midStar(xx, yy, s, col);
+      else if (kind === 'moons') { if ((r + Math.round(xx / gap)) % 2) midMoonShape(xx, yy, s, col); else midStar(xx, yy, s * 0.8, col); }
+      else { ctx.fillStyle = col; ctx.beginPath(); ctx.arc(xx, yy, s * 0.8, 0, 7); ctx.fill(); }
+    }
+}
+// 🎩 a floppy nightcap: cx = middle of the head, top = top of the head, u = size, face 1 = flops to the left (behind),
+// o = { vy (the pom-pom bounces when you jump), pattern, pc (pattern color), band, pom }
+function midCap(cx, top, u, face, col, o = {}) {
+  const vy = o.vy || 0, dy = Math.max(-0.35, Math.min(0.35, -vy * 0.035)) * u + Math.sin(frame * 0.3) * Math.min(3, Math.abs(vy) * 0.3);
+  const tx = -0.85 * u, ty = -0.15 * u + dy;
+  ctx.save(); ctx.translate(cx, top); ctx.scale(face < 0 ? -1 : 1, 1);
+  ctx.lineJoin = 'round'; ctx.strokeStyle = 'rgba(20,20,60,.55)'; ctx.lineWidth = Math.max(1, u * 0.045);
+  const path = () => { ctx.beginPath(); ctx.moveTo(0.5 * u, 0);
+    ctx.bezierCurveTo(0.52 * u, -0.75 * u, 0.05 * u, -1.05 * u + dy * 0.3, tx, ty);
+    ctx.quadraticCurveTo(-0.3 * u, -0.5 * u + dy * 0.3, -0.5 * u, 0); ctx.closePath(); };
+  path(); ctx.fillStyle = col; ctx.fill();
+  ctx.save(); ctx.clip(); midPattern(o.pattern || 'stars', -u, -1.25 * u, 2 * u, 1.4 * u, o.pc || '#fff59d', Math.max(1.6, u * 0.09)); ctx.restore();
+  path(); ctx.stroke();
+  ctx.beginPath(); ctx.roundRect(-0.56 * u, -0.12 * u, 1.12 * u, 0.26 * u, 0.13 * u); ctx.fillStyle = o.band || '#fff'; ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.arc(tx, ty, Math.max(2.5, 0.17 * u), 0, 7); ctx.fillStyle = o.pom || '#fff'; ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+// 🧸 a teddy bear standing at (x, bottom y), s = how tall
+function midTeddy(x, y, s) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(s / 27, s / 27);
+  const br = '#a1683a', lt = '#e0b07a', dk = '#3e2723';
+  const blob = (bx, by, rx, ry, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.ellipse(bx, by, rx, ry, 0, 0, 7); ctx.fill(); };
+  blob(-4, -3, 3.6, 3.2, br); blob(4, -3, 3.6, 3.2, br);                      // feet
+  blob(0, -9, 7, 7.5, br); blob(0, -8, 4, 4.2, lt);                           // tummy
+  blob(-7, -11, 2.8, 4, br); blob(7, -11, 2.8, 4, br);                        // arms
+  blob(-5.2, -24, 2.8, 2.8, br); blob(5.2, -24, 2.8, 2.8, br); blob(-5.2, -24, 1.4, 1.4, lt); blob(5.2, -24, 1.4, 1.4, lt);   // ears
+  blob(0, -19, 6.8, 6.3, br); blob(0, -16.8, 3.3, 2.5, lt);                   // head + snout
+  blob(-2.5, -20.3, 1, 1.1, dk); blob(2.5, -20.3, 1, 1.1, dk); blob(0, -17.5, 1.3, 0.9, dk);
+  ctx.fillStyle = '#ff80ab'; ctx.beginPath(); ctx.moveTo(-3, -12.5); ctx.lineTo(0, -11); ctx.lineTo(3, -12.5); ctx.lineTo(3, -9.5); ctx.lineTo(0, -11); ctx.lineTo(-3, -9.5); ctx.fill();   // bow tie
+  ctx.restore();
+}
+function midPillow(x, y, w, h, col = '#fffde7') {      // a puffy pillow (x, y = top left)
+  ctx.save(); ctx.strokeStyle = 'rgba(60,60,110,.5)'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, Math.min(w, h) * 0.42); ctx.fillStyle = col; ctx.fill(); ctx.stroke();
+  ctx.strokeStyle = 'rgba(120,120,170,.35)'; ctx.beginPath(); ctx.moveTo(x + w * 0.2, y + h * 0.5); ctx.quadraticCurveTo(x + w * 0.5, y + h * 0.35, x + w * 0.8, y + h * 0.5); ctx.stroke();
+  ctx.restore();
+}
+function midSlipper(x, y, w, col = '#f48fb1') {        // a fluffy slipper sitting on y
+  const h = w * 0.45;
+  roundRect(x, y - h, w, h, h / 2, col);
+  ctx.fillStyle = '#fff'; for (let k = 0; k < 3; k++) { ctx.beginPath(); ctx.arc(x + w * (0.55 + k * 0.15), y - h * 0.9, h * 0.32, 0, 7); ctx.fill(); }
+}
+function midZ(x, y, size, seed) {                        // sleepy z z Z floating up
+  ctx.save(); ctx.textAlign = 'center'; ctx.lineJoin = 'round';
+  for (let k = 0; k < 3; k++) {
+    const ph = ((frame * 0.5 + seed * 37 + k * 40) % 120) / 120, s = size * (0.6 + ph * 0.6);
+    ctx.globalAlpha = Math.sin(ph * Math.PI) * 0.95;
+    ctx.font = `bold ${s}px "Comic Sans MS", "Chalkboard SE", sans-serif`;
+    ctx.lineWidth = s / 5; ctx.strokeStyle = '#1a237e'; ctx.fillStyle = '#e1f5fe';
+    const zx = x + ph * size * 0.9 + Math.sin(ph * 6 + k) * 3, zy = y - ph * size * 2;
+    ctx.strokeText(ph > 0.5 ? 'Z' : 'z', zx, zy); ctx.fillText(ph > 0.5 ? 'Z' : 'z', zx, zy);
+  }
+  ctx.restore();
+}
+
+// 🌌 the night sky: deep blue, lots of twinkly stars, the real moon phase, sleepy planet, moonlit hills
+function midBackground(L) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#040824'); g.addColorStop(0.6, midMix(L.sky[1], '#0d1b4a', 0.7)); g.addColorStop(1, midMix(L.sky[1], '#22357a', 0.55));
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (let i = 0; i < 150; i++) {
+    const sx = ((i * 137.5 - camX * (0.02 + (i % 3) * 0.025)) % W + W) % W, sy = (i * 71.3) % 430;
+    const tw = 0.5 + 0.5 * Math.sin(frame * 0.05 + i * 1.7);
+    ctx.fillStyle = `rgba(255,253,231,${0.25 + 0.6 * tw})`;
+    const sz = i % 9 === 0 ? 3 : i % 3 ? 1.5 : 2;
+    ctx.fillRect(sx, sy, sz, sz);
+    if (i % 13 === 0 && tw > 0.6) { const r = 3 + tw * 4; ctx.fillRect(sx - r + 1, sy + 0.5, r * 2, 1); ctx.fillRect(sx + 1, sy - r + 0.5, 1, r * 2); }
+  }
+  const ss = frame % 420;                              // shooting star
+  if (ss < 40) {
+    const sx = 900 - ss * 18, sy = 40 + ss * 5;
+    const tail = ctx.createLinearGradient(sx, sy, sx + 90, sy - 25);
+    tail.addColorStop(0, '#fff'); tail.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.strokeStyle = tail; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + 90, sy - 25); ctx.stroke();
+  }
+  const px = 780 - camX * 0.04, py = 120;              // the ringed planet, in moonlight
+  ctx.fillStyle = midMix(L.planet, '#283593', 0.5); ctx.beginPath(); ctx.arc(px, py, 55, 0, 7); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,30,.3)'; ctx.beginPath(); ctx.arc(px + 15, py + 10, 50, 0, 7); ctx.fill();
+  ctx.strokeStyle = 'rgba(200,220,255,.4)'; ctx.lineWidth = 6; ctx.beginPath(); ctx.ellipse(px, py, 95, 20, -0.3, 0, 7); ctx.stroke();
+  const mx = 210 - camX * 0.05, my = 92, r = 34;       // 🌕 the moon (the same shape as the real one tonight)
+  midGlow(mx, my, r * 3.2, `rgba(255,248,200,${0.22 + 0.04 * Math.sin(frame * 0.03)})`);
+  ctx.fillStyle = 'rgba(70,80,130,.55)'; ctx.beginPath(); ctx.arc(mx, my, r, 0, 7); ctx.fill();
+  const waxing = MOON_P < 0.5, crescent = MOON_P < 0.25 || MOON_P > 0.75;
+  ctx.fillStyle = '#fff8d6'; ctx.beginPath();
+  ctx.arc(mx, my, r, -Math.PI / 2, Math.PI / 2, !waxing);
+  ctx.ellipse(mx, my, r * Math.abs(Math.cos(MOON_P * 2 * Math.PI)), r, 0, Math.PI / 2, Math.PI * 1.5, waxing ? crescent : !crescent);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(200,190,140,.35)';
+  for (const [dx, dy, cr] of [[-10, -8, 6], [8, 10, 5], [12, -12, 3.5], [-6, 16, 3]]) { ctx.beginPath(); ctx.arc(mx + dx, my + dy, cr, 0, 7); ctx.fill(); }
+  if (L.deco) drawDeco(L);
+  for (const [color, speed, height, size, k] of [[L.hill, 0.3, 340, 90, 0.55], [L.hill2, 0.5, 400, 60, 0.45]]) {
+    ctx.fillStyle = midMix(color, '#0a1236', k);
+    ctx.beginPath(); ctx.moveTo(0, H);
+    for (let x = 0; x <= W; x += 10) {
+      const wx = x + camX * speed, t = (wx / size) % 2;
+      ctx.lineTo(x, height - (t < 1 ? t : 2 - t) * 70 - Math.sin(wx / 37) * 10);
+    }
+    ctx.lineTo(W, H); ctx.fill();
+  }
+}
+function midFireflies() {                               // ✨ fireflies drifting over everything
+  for (let i = 0; i < 14; i++) {
+    const x = ((i * 197 + frame * (0.25 + (i % 4) * 0.1) - camX * 0.6) % (W + 40) + W + 40) % (W + 40) - 20;
+    const y = 250 + (i * 53) % 220 + Math.sin(frame * 0.03 + i) * 18;
+    const a = 0.3 + 0.35 * Math.sin(frame * 0.08 + i * 2);
+    if (a < 0.05) continue;
+    midGlow(x, y, 11, `rgba(220,255,120,${a})`);
+    ctx.fillStyle = `rgba(250,255,200,${Math.min(1, a + 0.3)})`; ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+  }
+}
+function midTitle(bob) {
+  if (frame % 120 === 0) MID = midIs();               // turns itself on/off at 7pm / 6am (only on the title screen)
+  midIdle = 0;
+  text('~ Midnight Edition 🌙 ~', W / 2, 232 + bob * 0.5, 32, '#fff59d');
+  roundRect(14, 12, 200, 38, 19, 'rgba(26,35,126,.8)');   // top left (the touch START / BACK buttons sit top right)
+  text('🌙 Midnight Mode', 114, 38, 19, '#fff59d');
+  midFireflies();
+}
+function midIdleCalc(p) {                               // how long Robo has been standing still (only for pictures)
+  if (!(state === 'play' && p.onGround && Math.abs(p.vx) < 0.3 && !keys.left && !keys.right)) midIdleFrom = frame;
+  midIdle = frame - midIdleFrom;
+}
+function midPJ(x, y, w, h) {                             // 🤖 Robo's blue + white striped pajama top
+  const bx = x + 2, by = y + h * 0.5, bw = w - 4, bh = h * 0.4;
+  ctx.save(); ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 6); ctx.clip();
+  ctx.fillStyle = gc('#e3f2fd', '#fff8e1'); ctx.fillRect(bx, by, bw, bh);
+  midPattern('vstripes', bx, by, bw, bh, gc('#42a5f5', '#ffb300'), 2.6);
+  ctx.fillStyle = gc('#1e88e5', '#ff8f00'); ctx.fillRect(bx, by, bw, 2.5);   // collar
+  ctx.restore();
+  ctx.fillStyle = '#fff';                               // pajama pant cuffs
+  ctx.fillRect(x + 4, y + h - 2.5, 8, 1.5); ctx.fillRect(x + w - 12, y + h - 2.5, 8, 1.5);
+}
+// 👾 the green aliens in pajamas: a pajama top, sleepy eyelid, fuzzy slippers, a nightcap, and some hug a teddy or a pillow
+function midEnemy(e, y, h) {
+  const v = midId(e) % 3, d = e.vx > 0 ? 3 : -3, f = e.vx > 0 ? 1 : -1;
+  const pj = ['#f8bbd0', '#d1c4e9', '#b3e5fc'][v], pjs = ['#ec407a', '#7e57c2', '#29b6f6'][v], capC = ['#7e57c2', '#29b6f6', '#ec407a'][v];
+  if (v === 2) midPillow(e.x + 14 - f * 16 - 8, y + h * 0.42, 17, 12);   // pillow tucked behind
+  ctx.save(); ctx.beginPath(); ctx.roundRect(e.x, y, e.w, h, [14, 14, 6, 6]); ctx.clip();
+  ctx.fillStyle = pj; ctx.fillRect(e.x, y + h * 0.66, e.w, h);
+  midPattern(v === 1 ? 'dots' : 'vstripes', e.x, y + h * 0.66, e.w, h * 0.34, pjs, 2.2);
+  ctx.restore();
+  const step = Math.sin(frame * 0.3) * 3;              // fuzzy slippers
+  midSlipper(e.x + 1 + step, e.y + e.h + 1, 11, pjs); midSlipper(e.x + 16 - step, e.y + e.h + 1, 11, pjs);
+  const ex = e.x + 14 + d, ey = y + 12;                // one big sleepy eye
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(ex, ey, 8, 0, 7); ctx.fill();
+  ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(e.x + 15 + d * 1.3, y + 14, 4, 0, 7); ctx.fill();
+  ctx.fillStyle = '#4caf50'; ctx.beginPath(); ctx.arc(ex, ey, 8.6, Math.PI + 0.25, -0.25); ctx.closePath(); ctx.fill();   // droopy eyelid
+  ctx.strokeStyle = '#1b5e20'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(ex - 8, ey - 2); ctx.lineTo(ex + 8, ey - 2);
+  ctx.moveTo(ex - 5, ey - 2); ctx.lineTo(ex - 7, ey + 1); ctx.moveTo(ex + 5, ey - 2); ctx.lineTo(ex + 7, ey + 1); ctx.stroke();   // lashes
+  midCap(e.x + 14, y + 4, 18, f, capC, { vy: e.vy * 0.3, pattern: v === 0 ? 'stars' : v === 1 ? 'moons' : 'dots' });
+  if (v === 1) midTeddy(e.x + 14 + f * 13, y + h + 1, 15);   // hugging a teddy
+  if (v === 2) midZ(e.x + 22, y - 14, 13, midId(e));
+}
+
+// 👑 bosses in pajamas
+const MID_GLOOP = { '': ['#ff80ab', 'stars', '#fff59d', '#ffffff'], magma: ['#5c6bc0', 'moons', '#fff59d', '#ffe0b2'], golden: ['#7e57c2', 'dots', '#ffffff', '#fff8e1'], bubble: ['#4dd0e1', 'dots', '#ffffff', '#e0f7fa'] };
+function midOnesie(b, wob) {                            // polka dots / stars / moons all over a Gloop's onesie
+  const c = MID_GLOOP[b.look] || MID_GLOOP[''];
+  ctx.save(); ctx.beginPath(); ctx.roundRect(b.x - wob / 2, b.y + wob, b.w + wob, b.h - wob, [45, 45, 14, 14]); ctx.clip();
+  midPattern(b.look === 'magma' ? 'stars' : b.look === 'golden' ? 'moons' : 'dots', b.x - 20, b.y + wob, b.w + 40, b.h, 'rgba(255,255,255,.38)', 4);
+  ctx.restore();
+}
+function midBlob(b, wob, cx, look, dark) {
+  const c = MID_GLOOP[b.look] || MID_GLOOP[''], f = look < 0 ? -1 : 1;
+  for (const ex of [cx - 18, cx + 18]) {               // heavy sleepy eyelids
+    ctx.fillStyle = dark; ctx.beginPath(); ctx.arc(ex, b.y + 32 + wob, 11.8, Math.PI + 0.45, -0.45); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = '#1a1033'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(ex - 10.5, b.y + 27 + wob); ctx.lineTo(ex + 10.5, b.y + 27 + wob); ctx.stroke();
+  }
+  midSlipper(b.x - 4, b.y + b.h + 2, 30, c[0]); midSlipper(b.x + b.w - 26, b.y + b.h + 2, 30, c[0]);
+  if (b.look === 'magma') midTeddy(cx - f * 52, b.y + b.h, 34);
+  else midPillow(b.x + (f > 0 ? -22 : b.w - 12), b.y + b.h - 44, 34, 26, b.look === 'golden' ? '#fff3e0' : '#e1f5fe');
+  if (b.look === 'golden') midTeddy(cx + f * 52, b.y + b.h, 30);
+  midCap(cx + f * 4, b.y + wob + 8, 60, f, c[0], { vy: b.vy, pattern: c[1], pc: c[2], band: c[3], pom: c[3] });
+  midZ(cx + 44, b.y + wob - 34, 22, 1);
+}
+function midShellPJ(b, cx) {                            // stripes (or snowy dots) + buttons on the crab's shell
+  ctx.save(); ctx.beginPath(); ctx.ellipse(cx, b.y + 36, b.w / 2 - 12, 24, 0, 0, 7); ctx.clip();
+  midPattern(b.look === 'frosty' ? 'dots' : 'vstripes', cx - 50, b.y + 10, 100, 52, 'rgba(255,255,255,.42)', b.look === 'frosty' ? 3.5 : 5);
+  ctx.restore();
+  ctx.fillStyle = '#fff59d'; for (const k of [0, 1]) { ctx.beginPath(); ctx.arc(cx, b.y + 44 + k * 9, 2.6, 0, 7); ctx.fill(); }
+}
+function midCrab(b, cx, look) {
+  const fr = b.look === 'frosty', f = look < 0 ? -1 : 1;
+  for (let i = 0; i < 3; i++) for (const s of [-1, 1]) midSlipper(cx + s * (45 + i * 10) - 6, b.y + b.h + 2, 12, fr ? '#f06292' : '#90caf9');
+  if (fr) midPillow(cx - f * 58 - 17, b.y - 12, 34, 24, '#e1f5fe');   // a fluffy pillow in one claw
+  midTeddy(cx + f * 58, b.y + 8, 30);                   // a teddy pinched in the other claw
+  midCap(cx, b.y - 5, 40, f, fr ? '#f06292' : '#1565c0', { vy: b.vy, pattern: fr ? 'dots' : 'stars', pc: fr ? '#ffffff' : '#ffd740' });
+  midZ(cx - 30, b.y - 34, 18, 2);
+}
+function midPilot(b, cx, look, pilot) {                 // UFO pilots: sleepy eyes; Max gets a sleep mask pushed up on its head
+  const f = look < 0 ? -1 : 1, mom = b.look === 'mother';
+  midTeddy(cx - f * 20, b.y + 26, 18);                  // a teddy riding along in the dome
+  for (const ex of [cx - 5 + look / 2, cx + 5 + look / 2]) {   // droopy eyelids (half closed)
+    ctx.fillStyle = pilot; ctx.fillRect(ex - 3.6, b.y + 10, 7.2, 3.6);
+    ctx.strokeStyle = '#1b1b2f'; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(ex - 3.6, b.y + 13.6); ctx.lineTo(ex + 3.6, b.y + 13.6); ctx.stroke();
+  }
+  if (mom) {
+    ctx.strokeStyle = '#ad1457'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(cx, b.y + 18, 13, Math.PI + 0.3, -0.3); ctx.stroke();   // the strap
+    for (const s of [-1, 1]) {
+      ctx.fillStyle = '#f48fb1'; ctx.strokeStyle = '#ad1457'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.ellipse(cx + s * 6, b.y + 7, 6, 3.6, s * 0.25, 0, 7); ctx.fill(); ctx.stroke();
+      ctx.strokeStyle = '#4a148c'; ctx.beginPath(); ctx.arc(cx + s * 6, b.y + 6.5, 2.6, 0.3, Math.PI - 0.3); ctx.stroke();   // closed eyes printed on the mask
+    }
+  } else midCap(cx, b.y + 6, 24, f, '#26a69a', { vy: 0, pattern: 'stars' });
+}
+function midHull(b, cx) {                               // the saucer's pajamas (Mega Saucer) or a fancy robe (Mothership Max)
+  ctx.save(); ctx.beginPath(); ctx.ellipse(cx, b.y + 34, b.w / 2, 18, 0, 0, 7); ctx.clip();
+  if (b.look === 'mother') {
+    ctx.fillStyle = '#6a1b9a'; ctx.fillRect(b.x, b.y + 14, b.w, 42);
+    midPattern('moons', b.x, b.y + 16, b.w, 40, 'rgba(255,215,64,.35)', 4);
+    ctx.fillStyle = '#f3e5f5';                          // fluffy white collar
+    ctx.beginPath(); ctx.moveTo(cx - 34, b.y + 16); ctx.lineTo(cx, b.y + 44); ctx.lineTo(cx + 34, b.y + 16); ctx.lineTo(cx + 20, b.y + 16); ctx.lineTo(cx, b.y + 32); ctx.lineTo(cx - 20, b.y + 16); ctx.fill();
+    ctx.fillStyle = '#ffd740'; ctx.fillRect(b.x, b.y + 40, b.w, 5);   // golden belt
+    ctx.strokeStyle = '#ffd740'; ctx.lineWidth = 4; ctx.beginPath(); ctx.ellipse(cx, b.y + 34, b.w / 2 - 2, 16, 0, 0, 7); ctx.stroke();   // gold trim
+  } else {
+    ctx.fillStyle = '#9fa8da'; ctx.fillRect(b.x, b.y + 14, b.w, 42);
+    midPattern('moons', b.x, b.y + 16, b.w, 40, '#fff59d', 4);
+  }
+  ctx.restore();
+  if (b.look === 'mother') {                            // the belt's bow
+    ctx.fillStyle = '#ffca28'; ctx.beginPath(); ctx.moveTo(cx + 26, b.y + 42); ctx.lineTo(cx + 16, b.y + 35); ctx.lineTo(cx + 16, b.y + 49); ctx.closePath();
+    ctx.moveTo(cx + 26, b.y + 42); ctx.lineTo(cx + 36, b.y + 35); ctx.lineTo(cx + 36, b.y + 49); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.arc(cx + 26, b.y + 42, 3, 0, 7); ctx.fill();
+  }
+  midZ(cx + b.w / 2 - 6, b.y - 6, 20, 3);
+}
+// 💬 a beaten boss yawns "time for bed!" (and the first one at night gives the 🌙 Midnight Jumper trophy)
+function midBossBye() {
+  if (state !== 'play' && state !== 'dying' && state !== 'levelDone') return;
+  if (((boss && boss.dying) || bossState === 'defeated') && (!midBye || midBye.flag !== flag)) {
+    const b = boss || { x: (arenaStart + 17) * T, y: (rows - 2) * T - 80, w: 90 };
+    midBye = { flag, f0: frame, x: b.x + b.w / 2, y: b.y };
+    trophy('rjMidnight');
+  }
+  if (!midBye || midBye.flag !== flag) return;
+  if (boss && boss.dying) { midBye.x = boss.x + boss.w / 2; midBye.y = boss.y; }
+  const age = frame - midBye.f0; if (age > 270) return;
+  const bw = 330, bh = 58, x = Math.max(camX + 12, Math.min(camX + W - bw - 12, midBye.x - bw / 2)), y = Math.max(midBye.y < 228 ? 236 : 228, midBye.y - bh - 26);
+  ctx.save(); ctx.globalAlpha = Math.min(1, age / 12, (270 - age) / 20);
+  ctx.fillStyle = '#fffde7'; ctx.strokeStyle = '#283593'; ctx.lineWidth = 3;
+  const tx = Math.max(x + 30, Math.min(x + bw - 30, midBye.x));
+  ctx.beginPath(); ctx.roundRect(x, y, bw, bh, 22); ctx.fill(); ctx.stroke();
+  const up = midBye.y < y, ey = up ? y : y + bh, k = up ? -1 : 1;   // the tail points at the boss (up for flying saucers)
+  ctx.beginPath(); ctx.moveTo(tx - 12, ey - k * 1.5); ctx.lineTo(tx, ey + k * 18); ctx.lineTo(tx + 12, ey - k * 1.5); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(tx - 12, ey); ctx.lineTo(tx, ey + k * 18); ctx.lineTo(tx + 12, ey); ctx.stroke();
+  ctx.fillStyle = '#283593'; ctx.textAlign = 'center';
+  ctx.font = 'bold 21px "Comic Sans MS", "Chalkboard SE", sans-serif'; ctx.fillText('*yawn* Okay, okay...', x + bw / 2, y + 25);
+  ctx.fillText('time for bed! 😴', x + bw / 2, y + 49);
+  ctx.restore();
+}
+
+// 🛏️ the win screen: Robo tucked into bed with his teddy
+function midWin() {
+  midFireflies();
+  const bx = 24, by = 404;
+  text('Sweet dreams, Robo! 🌙', 148, 392, 20, '#fff59d');
+  roundRect(bx, by + 8, 22, 90, 8, '#8d6e63'); roundRect(bx + 2, by + 2, 18, 12, 6, '#a1887f');   // headboard
+  roundRect(bx + 222, by + 46, 18, 52, 8, '#8d6e63');                                              // footboard
+  roundRect(bx + 18, by + 64, 210, 22, 6, '#6d4c41');                                              // bed frame
+  ctx.fillStyle = '#5d4037'; ctx.fillRect(bx + 24, by + 86, 8, 12); ctx.fillRect(bx + 212, by + 86, 8, 12);
+  midPillow(bx + 22, by + 30, 70, 34, '#ffffff');
+  const hx = bx + 46, hy = by + 22;                     // Robo's head on the pillow, eyes closed
+  roundRect(hx - 6, hy + 10, 6, 9, 3, '#2979ff'); roundRect(hx + 34, hy + 10, 6, 9, 3, '#2979ff');
+  roundRect(hx - 2, hy, 38, 30, 12, '#ffffff');
+  roundRect(hx + 2, hy + 4, 30, 20, 9, '#111827');
+  ctx.strokeStyle = '#40c4ff'; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+  for (const ex of [hx + 10, hx + 24]) { ctx.beginPath(); ctx.arc(ex, hy + 12, 4, 0.2, Math.PI - 0.2); ctx.stroke(); }
+  ctx.lineCap = 'butt';
+  midCap(hx + 17, hy + 2, 30, 1, '#3949ab', { vy: 0 });
+  midTeddy(bx + 112, by + 62, 34);                      // teddy snuggled in next to him
+  ctx.save(); ctx.beginPath(); ctx.roundRect(bx + 26, by + 46, 200, 30, [14, 14, 6, 6]); ctx.clip();   // the starry blanket
+  ctx.fillStyle = '#5c6bc0'; ctx.fillRect(bx + 26, by + 46, 200, 30);
+  midPattern('stars', bx + 26, by + 50, 200, 30, '#fff59d', 3.2);
+  ctx.fillStyle = '#e8eaf6'; ctx.fillRect(bx + 26, by + 46, 200, 6);
+  ctx.restore();
+  midZ(hx + 40, hy + 4, 14, 5);
+}
+
 function draw() {
   const L = LEVELS[Math.min(levelIndex, LEVELS.length - 1)];
   if (state === 'title') {
     drawBackground(LEVELS[0]);
     const bob = Math.sin(frame * 0.06) * 10;
     text('ROBO JUMP!', W / 2, 190 + bob, 90, '#7df9ff');
+    if (MID) midTitle(bob);                            // 🌙 Midnight Edition + badge
     text('Collect coins ⭐ Bop the aliens ⭐ Fly home in the rocket!', W / 2, 270, 26);
     if (Math.floor(frame / 30) % 2) text('Press SPACE to play!', W / 2, 360, 40, '#69f0ae');
     text('← → move    SPACE jump    Hold SPACE to hover    M music', W / 2, 450, 24);
     text('🤫 Psst... there is a SECRET hiding somewhere up high!', W / 2, 495, 18, '#ffd740');
     drawLookPicker();
+    if (newOpen()) {                                   // 🚀 the 3 new places (after beating Mothership Max)
+      const b = NEWW_BTN; roundRect(b.x, b.y, b.w, b.h, 16, frame % 60 < 30 ? '#7c4dff' : '#651fff');
+      text('🚀 NEW PLACES! (P)', b.x + b.w / 2, b.y + 31, 22, '#fff59d');
+    }
+    drawNewBtn();
     return;
   }
   if (state === 'win') {
-    drawBackground(LEVELS[MAIN_LEVELS - 1]);
+    const nw = winKind === 'new';
+    drawBackground(LEVELS[nw ? LEVELS.length - 1 : MAIN_LEVELS - 1]);
     ctx.save(); ctx.translate(-camX, 0); drawParticles(); ctx.restore();
     const bob = Math.sin(frame * 0.08) * 10;
-    text('YOU WIN!! 🎉', W / 2, 200 + bob, 90, '#ffd740');
-    text(`You got ${totalCoins} coins!`, W / 2, 290, 40);
-    if (Math.floor(frame / 30) % 2) text('Press SPACE to play again!', W / 2, 362, 34, '#69f0ae');
-    drawSecretCode('🌙 ⭐ 🔺 🟣');
+    text(nw ? 'NEW PLACES DONE!! 🎪' : 'YOU WIN!! 🎉', W / 2, (nw ? 190 : 170) + bob, nw ? 68 : 90, '#ffd740');
+    text(`You got ${totalCoins} coins!`, W / 2, nw ? 260 : 240, 36);
+    if (nw) {
+      text('You beat Captain Carousel! 🎠', W / 2, 310, 30, '#7df9ff');
+      if (Math.floor(frame / 30) % 2) text('Press SPACE to go back to the start', W / 2, 372, 30, '#69f0ae');
+    } else {
+      text('🚀 3 NEW PLACES are open! 🫧 🔧 🎪', W / 2, 292, 30, '#7df9ff');
+      if (Math.floor(frame / 30) % 2) text('Press SPACE to fly there!', W / 2, 350, 32, '#69f0ae');
+      const b = L1_BTN; roundRect(b.x, b.y, b.w, b.h, 14, 'rgba(10,12,40,.7)');
+      text('🔁 Play Level 1 again (L)', b.x + b.w / 2, b.y + 27, 18, '#fff');
+      drawSecretCode('🌙 ⭐ 🔺 🟣');
+    }
+    if (MID) midWin();                                 // 🌙 Robo tucked into bed
     return;
   }
 
   drawBackground(L);
   ctx.save();
   ctx.translate(-Math.round(camX) + (shake ? (Math.random() - .5) * shake : 0), shake ? (Math.random() - .5) * shake : 0);
-  drawTiles(L);
+  drawTiles(MID ? midLevel(L) : L);
   for (const s of spikes) drawSpikes(s);
   for (const s of springs) drawSpring(s);
+  for (const m of movers) drawMover(m, MID ? midLevel(L) : L);
+  for (const b of pops) drawPop(b, L.pop);
   if (checkpoint) drawBeacon(checkpoint);
   if (portal) {
     const px = portal.x + portal.w / 2, py = portal.y + portal.h / 2;
@@ -1573,7 +2484,9 @@ function draw() {
   for (const e of enemies) drawEnemy(e);
   drawPlayer(player);
   drawParticles();
+  if (MID) midBossBye();                               // 🌙 "time for bed!" + the Midnight trophy
   ctx.restore();
+  if (MID) midFireflies();
 
   // HUD
   if (boss) {
@@ -1583,13 +2496,13 @@ function draw() {
   }
   if (bossBanner > 0 && state !== 'levelDone') text(bannerText, W / 2, 200, 56, bossState === 'fight' ? '#ff5252' : '#ffd740');
   if (bossBanner > 0 && bossState === 'fight') text('Jump on its head!', W / 2, 250, 28);
-  text(L.secret ? `🤫 SECRET: ${L.name}` : `Level ${levelIndex + 1}: ${L.name}`, 20, 42, 28, L.secret ? '#ffd740' : '#fff', 'left');
+  text(L.secret ? `🤫 SECRET: ${L.name}` : `${L.fresh ? '🆕 ' : ''}Level ${L.fresh ? levelIndex : levelIndex + 1}: ${L.name}`, 20, 42, 28, L.secret ? '#ffd740' : '#fff', 'left');
   drawCoin(W - 140, 32, frame * 0.08);
   text(`x ${totalCoins}`, W - 118, 42, 30, '#ffd740', 'left');
   text(musicOn ? '♪ M' : '♪ off', W - 20, H - 16, 18, '#fff', 'right');
   if (keyBanner > 0) { const kw = keyCount >= 5 ? 340 : 250; roundRect(W / 2 - kw, 300, kw * 2, 54, 16, 'rgba(60,40,0,.75)'); text(keyCount >= 5 ? '🔑 ALL 5 KEYS! Open the Secret Door in the book! ✨' : `🔑 SECRET KEY! You found ${keyCount} of 5!`, W / 2, 338, keyCount >= 5 ? 22 : 30, '#ffd740'); }
   if (stickerNew > 0) { roundRect(W / 2 - 170, 140, 340, 48, 16, 'rgba(80,0,90,.75)'); text('⭐ NEW STICKER! ⭐', W / 2, 175, 30, '#ffea00'); }
-  if (helpTimer > 0) text('Hold SPACE in the air to hover with your jet boots!', W / 2, 100, 24);
+  if (helpTimer > 0) text(L.tip || 'Hold SPACE in the air to hover with your jet boots!', W / 2, 100, 24);
   if (state === 'levelDone') {
     text('BLAST OFF! 🚀', W / 2, 220, 80, '#7df9ff');
     text(`You found ${levelCoins} coins in this level!`, W / 2, 290, 30);
@@ -1598,10 +2511,28 @@ function draw() {
 }
 
 // ---------- Main loop (steady speed on every screen) ----------
+// 🎬 Replay Studio hooks (see the RS script at the top)
+RS.hooks = {
+  ctx: () => ({ frame, levelIndex, totalCoins, secretBack, look, monsterHat, goldOn, keyCount }),
+  setCtx: c => { frame = c.frame; levelIndex = c.levelIndex; totalCoins = c.totalCoins; secretBack = c.secretBack; look = c.look; monsterHat = c.monsterHat; goldOn = c.goldOn; keyCount = c.keyCount; },
+  st: () => RS.snap(['gfBundles', 'gfGold', 'gfKeys', 'gfLooks', 'gfGhost', 'gfMonster']),
+  start: lv => loadLevel(lv),
+  post: () => ({ frame, camX, bossBanner, bannerText, helpTimer, levelIndex }),
+  setPost: p => { frame = p.frame; camX = p.camX; bossBanner = p.bossBanner; bannerText = p.bannerText; helpTimer = p.helpTimer; levelIndex = p.levelIndex; },
+  getIn: () => (keys.left ? 1 : 0) | (keys.right ? 2 : 0) | (keys.jump ? 4 : 0) | (jumpPressed ? 8 : 0),
+  setIn: m => { keys.left = !!(m & 1); keys.right = !!(m & 2); keys.jump = !!(m & 4); jumpPressed = !!(m & 8); },
+  pos: () => player ? Math.round(player.x) + ',' + Math.round(player.y) : '',
+  alive: () => state === 'play' || state === 'dying' || state === 'levelDone',
+  won: () => state === 'levelDone' || state === 'win',
+  label: () => (LEVELS[levelIndex] && (LEVELS[levelIndex].fresh ? '🆕 ' : '') + LEVELS[levelIndex].name) || 'Level ' + (levelIndex + 1),
+  wake: () => { if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (_) {} } else if (actx.resume) actx.resume(); },
+};
+RS.boot();
+
 let last = performance.now(), acc = 0;
 function loop(now) {
-  acc += Math.min(100, now - last); last = now;
-  while (acc >= 1000 / 60) { update(); acc -= 1000 / 60; }
+  acc += Math.min(100, now - last) * RS.speed; last = now;
+  while (acc >= 1000 / 60) { if (RS.tick()) { try { update(); } finally { RS.after(); } } acc -= 1000 / 60; }
   playMusic();
   draw();
   requestAnimationFrame(loop);
