@@ -177,6 +177,14 @@ window.GAMES_DATA = [
     "source": "https://ses.q5labs.co/hatchling/index.html"
   },
   {
+    "slug": "robo-city",
+    "title": "ROBO CITY",
+    "genre": "ADVENTURE \u00b7 REIMAGINED",
+    "status": "PRESS START",
+    "icon": "robocity",
+    "source": "https://ses.q5labs.co/robo-city/index.html"
+  },
+  {
     "slug": "game-factory",
     "title": "GAME FACTORY",
     "genre": "BY BEN \u00b7 550+ GAMES",
